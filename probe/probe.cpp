@@ -334,7 +334,7 @@ static DWORD WINAPI worker (void*)
   probe_log ("probe %s on %s (sk+%x)", PROBE_ID, PROBE_NAME, PROBE_RVA);
   guarded_start ();
 
-  int status = g_broken ? -1 : g_create (L"skcon probe", target (), (void*)&probe_enter, &g_probe_original);
+  int status = g_broken ? -1 : g_create (L"sk-devtools probe", target (), (void*)&probe_enter, &g_probe_original);
   if (status == 0)
   {
     status = g_enable (target ());

@@ -1,0 +1,44 @@
+# Bridge
+
+The DLL inside the game that [sk-mcp](mcp.md) talks to. Normally `sk_attach` loads it.
+
+To have it from the start, put this in the game's SK INI with the game closed (`sk-bridge32.dll` and `Win32` for 32-bit
+games), and remove it when done. The file can be UTF-16: use an editor that keeps its encoding.
+
+```ini
+[Import.SKBridge]
+Filename=C:\path\to\sk-devtools\bin\sk-bridge64.dll
+When=PlugIn
+Role=PlugIn
+Architecture=x64
+```
+
+SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
+
+## How it works
+
+- Pipe `\\.\pipe\sk-bridge-<pid>`, one client at a time. Both ways, a message is a 32-bit little-endian length and that
+  many bytes of JSON.
+- Only the user running the game can open it, not over the network, and not from a lower integrity level than the game's.
+- Requests run one at a time on the bridge's own thread, as SK's console does not lock; see "Threads" in
+  [console.md](console.md).
+- Every request and the start of its reply are written to `sk-bridge.log` in SK's config folder. Delete it when you like.
+- `sk-bridge.journal.json` there holds the old values of changed settings; it is written before each change.
+
+| `op` | Arguments | |
+|---|---|---|
+| `hello` | | Protocol version, process, SK DLL, config folder, window, changes |
+| `get` | `names` | Types and exact values |
+| `set` | `name`, `value` | Changes a variable. Refuses text that SK would turn into 0, and text values over 31 characters |
+| `run` | `line` | Runs a command; refuses variables |
+| `frames` | `ms` | Frames drawn over a time |
+| `graphics` | | Device and swap chain |
+| `restore` | `names` (optional) | Undoes changes |
+| `keep` | | Forgets the old values |
+
+The bridge does not check permission levels; sk-mcp does.
+
+`graphics` uses SK's pointers to the device and swap chain, which the game can destroy at that moment. That is a small risk
+of a crash, and only `sk_snapshot` uses it.
+
+Debug builds of SK are not supported. [mcp.md](mcp.md) says what was tested.

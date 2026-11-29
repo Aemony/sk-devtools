@@ -1,0 +1,74 @@
+# sk-mcp
+
+An MCP server that connects an AI assistant to a game running Special K (SK), through the [bridge](bridge.md).
+The Claude Code plugin starts it by itself; `build.cmd` must have been run where it is installed.
+For other clients: run `bin\sk-mcp.exe` without arguments (stdio). It must run on the machine the game runs on, on the
+user's desktop.
+
+## Tools
+
+| Tool | Does | Level |
+|---|---|---|
+| `sk_games` | Lists processes that have SK loaded | none |
+| `sk_attach` | Connects to a game, or asks for a higher level | asks the user |
+| `sk_snapshot` | Process, SK, window, display and HDR, device, swap chain, frame rate, overlays, changes | observe |
+| `sk_get` | Console names: type, exact value or help. Never runs anything | observe |
+| `sk_frames` | Average frame rate over a time | observe |
+| `sk_log` | Lists SK's logs, or reads the end of one | observe |
+| `sk_set` | Changes a variable; journaled | settings (some: full) |
+| `sk_restore` | Puts changed settings back, also those an earlier session left | settings |
+| `sk_run` | Runs a console command; not undoable | full |
+| `sk_detach` | Disconnects, and puts changed settings back unless told to keep them | none |
+
+[console.md](console.md) lists the names. One game at a time, and one assistant per game.
+
+Full is also needed to set `Memory.WorkingSet`, `Input.Gamepad.PowerOff`, `Display.RefreshRate`, `Window.Monitor`,
+`Window.PreferredMonitor` and `Platform.AchievementTest`.
+
+## Permission
+
+`sk_attach` opens a window on the desktop that names the game and the level. No answer within two minutes is a no. A yes
+lasts until the game, or the assistant's connection to it, ends.
+
+It protects against mistakes, not against malice: a program that runs as the user can do all of this without asking.
+
+`--allow level:game.exe` on the server's command line skips the window for one exe. Only the user decides that.
+
+## Anti-cheat
+
+Attaching is refused, without an override, while a known anti-cheat is running: a module in the game, or any process,
+service or driver on the machine. Files next to the game only give a warning, as many such games can be started without it.
+
+The list cannot be complete, and VAC is not detected. **Never use this on online games**, whatever it says.
+
+## Undo
+
+Every change made with `sk_set` is undone when the assistant disconnects, in whatever way. Exceptions:
+
+- It was told to keep them (`sk_detach` with `keep_changes`).
+- Something else has changed the value since. It is then left alone; `sk_detach` and `sk_restore` report it.
+- **The game closes first.** SK then saves the changed value. The old one is in `sk-bridge.journal.json` in SK's config
+  folder, the next `sk_attach` reports it, and `sk_restore` puts it back.
+- Console commands (`sk_run`), and text that was empty before, cannot be undone.
+
+## By hand
+
+```powershell
+.\bin\sk-mcp.exe call game.exe sk_snapshot
+```
+
+Arguments are `key=value`, e.g. `call game.exe sk_log file=dxgi.log filter=swap lines=20`. This asks like `sk_attach`, and
+can only observe.
+
+## Tested
+
+`mcp\test\test.py` (Python) with SK 26.11.26 (x64) and 26.11.4.1 (32-bit) as a local `dxgi.dll` in a small D3D11 app: the
+protocol, the tools, the levels, the permission window (answered no), undo in all the ways above except a value that
+something else changed, a memory fault, and the game closing. By hand, x64 only: loading as a plug-in, and anti-cheat by
+process name and by file (with stand-ins).
+
+Not tested: real games, global injection, other render APIs, HDR, games running as administrator, hung games, real
+anti-cheat, answering yes in the permission window, and using the server in Claude Code (beyond that it connects).
+
+SK can restart the game's process on its first run, so a process id seen just after the start may be gone. That may be what
+an earlier 32-bit test saw as an early exit with code 0.

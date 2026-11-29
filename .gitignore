@@ -2,4 +2,4 @@ bin/
 obj/
 probe/out/
 skprobe.*
-skcon.*.txt
+sk-bridge.*

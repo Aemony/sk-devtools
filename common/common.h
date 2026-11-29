@@ -1,4 +1,4 @@
-// Shared by the bridge (console/skcon.cpp) and probes (probe/probe.cpp).
+// Shared by the bridge (bridge/bridge.cpp) and probes (probe/probe.cpp).
 // attach/attach.cpp prints a message for each of these results.
 #pragma once
 

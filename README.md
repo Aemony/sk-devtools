@@ -5,8 +5,9 @@ Tools, reference docs and assistant skills for troubleshooting and developing
 
 | Tool | Does | Docs |
 |---|---|---|
-| `skcon` | Runs Special K's console commands in a running game from a script | [docs/skcon.md](docs/skcon.md) |
-| `sk-attach` | Loads skcon or a probe into a game that is already running | [docs/attach.md](docs/attach.md) |
+| `sk-mcp` | MCP server: lets an AI assistant inspect and adjust Special K in a running game, with permission and undo | [docs/mcp.md](docs/mcp.md) |
+| `sk-bridge` | The DLL in the game that sk-mcp talks to | [docs/bridge.md](docs/bridge.md) |
+| `sk-attach` | Loads the bridge or a probe into a game that is already running | [docs/attach.md](docs/attach.md) |
 | `sk-sym` | Looks up functions and globals in Special K's PDB | [docs/probes.md](docs/probes.md) |
 | Probes | Hook one of Special K's own functions in a running game, to log or change it | [docs/probes.md](docs/probes.md) |
 
@@ -24,13 +25,16 @@ Needs Visual Studio with the C++ tools. Everything goes into `bin`:
 ## Safety
 
 - **Not for online games or games with anti-cheat.** Attaching and hooking look like an attack to it.
-- Console changes are saved to INI, and `OSD.*` and `Platform.*` are shared by **all** games.
+- sk-mcp asks before attaching, refuses while it finds anti-cheat running, and undoes its changes when it disconnects.
+- If the game closes before that, the changes are saved, and `OSD.*` and `Platform.*` are shared by **all** games. The
+  old values are kept for the next time.
 - These are debugging aids, tested only in a small D3D11 app so far; each document lists what was and
   wasn't tested.
 
-## Skills for AI assistants
+## For AI assistants
 
-`skills` has one folder per skill, and the repository doubles as a Claude Code plugin and marketplace.
+`skills` has one folder per skill, and the repository doubles as a Claude Code plugin and marketplace. The plugin
+also starts sk-mcp.
 
 Install it once, in a terminal, from a clone of this repository:
 
@@ -43,7 +47,8 @@ claude plugin install sk-devtools@sk-devtools
 ```
 
 With the GitHub repository, use `<owner>/sk-devtools` in place of the path in the first command. New sessions then have the
-skills. An installed copy from GitHub has no `bin`; run `build.cmd` in it, or build a clone and use that.
+skills and the server. Build the clone **before** installing from it: the installed copy has the `bin` of that moment. An
+installed copy from GitHub has none: run `build.cmd` in it, or build a clone and use that. The server cannot start without.
 
 To try it for one session without installing, run this from your project's folder:
 
@@ -62,7 +67,8 @@ claude --plugin-dir C:\path\to\sk-devtools
 
 | Folder | Content |
 |---|---|
-| `console`, `attach`, `symbols`, `probe` | Source and scripts per tool |
+| `mcp`, `bridge`, `attach`, `symbols`, `probe` | Source and scripts per tool |
+| `console` | The known console names |
 | `common` | Code they share |
 | `docs`, `skills` | Documentation and skills |
 | `bin`, `obj`, `probe/out` | Build output, not in git |
@@ -70,3 +76,4 @@ claude --plugin-dir C:\path\to\sk-devtools
 ## License
 
 GPL-3.0, like Special K, whose interface declarations this mirrors. See [LICENSE](LICENSE).
+`common/json.hpp` is [JSON for Modern C++](https://github.com/nlohmann/json), MIT.

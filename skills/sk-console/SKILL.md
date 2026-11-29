@@ -1,25 +1,24 @@
 ---
 name: sk-console
-description: Inspect or change Special K's state in a running game through its command console (frame limiter, HDR, OSD, window, input, texture cache, shader mods, game memory). Use when troubleshooting Special K or a game running with it, to read live settings, test a setting without a restart, or narrow down which Special K feature causes a problem. Not for Special K's internal functions (use sk-probe) or for crashes (use logs and dumps).
+description: Inspect or change Special K's state in a running game (snapshot of swap chain, display, HDR, frame rate and overlays; logs; settings such as the frame limiter, HDR, OSD, window, input and texture cache). Use when troubleshooting Special K or a game running with it, to read live settings, test a setting without a restart, or narrow down which Special K feature causes a problem. Not for Special K's internal functions (use sk-probe) or for crashes (use logs and dumps).
 ---
 
 # Special K console
 
 Paths are relative to the repository root, two folders above this file. Read `CLAUDE.md` there for the shared rules.
+The tools are those of the `special-k` MCP server (`docs/mcp.md`).
 
-1. Read `docs/console.md`, at least "Syntax", "Reading results" and "Before changing anything". Find the names
-   you need in its tables.
-2. Find out where the game runs. On another machine, give the user a command file and ask for `skcon.out.txt`
-   (`docs/skcon.md`).
-3. Load the bridge, after asking the user:
-   - running game: `bin\sk-attach64.exe <exe or pid>` (or `sk-attach32.exe`), which prints the config folder;
-   - next launch: the `[Import.SKCon]` INI section in `docs/skcon.md`.
-   If `bin` is missing, run `build.cmd`.
-4. Take a baseline without side effects:
-   `console\skcon.ps1 -Dir '<config folder>' -Probe`
-5. For one name: `console\skcon.ps1 -Dir '<config folder>' '!info <name>'`. Never send a bare command name to see what it does.
-6. Change one thing at a time. Note the old value first, compare the returned value with what you sent, and
-   check the effect some other way (fps, SK's log, a screenshot or the user).
-7. Restore every changed value and read it back. `OSD.*` and `Platform.*` are global to all games.
-8. Report what you saw, what you changed and restored, and what you could not verify. If the INI
-   section was added, remind the user to remove it.
+1. Find out where the game runs. If it is another machine, or the tools are missing, give the user `bin\sk-mcp.exe call`
+   commands to run there. Missing tools usually mean that `build.cmd` was not run where the plugin is installed.
+2. `sk_games`, then `sk_attach` at level `observe` with a reason. The user is asked; after a no, do not retry.
+   Tell the user about `leftover_changes` and warnings.
+3. `sk_snapshot` as the baseline, then `sk_log` for what the snapshot raises.
+4. Before changing anything, read `docs/console.md`: "Syntax", "Before changing anything" and the names you need. Look names
+   up with `sk_get`.
+5. Ask for `settings` only when needed, and `full` only for a specific command. Prefer settings that are not global
+   (`OSD.*` and `Platform.*` are shared by all games).
+6. Change one thing at a time. Compare `after` with what you sent, and check the effect some other way (`sk_frames`,
+   `sk_log`, a screenshot or the user).
+7. `sk_detach` before the game closes, and check that everything was restored. Use `keep_changes` only when the user asks.
+8. Report what you saw, what you changed and restored, and what you could not verify. If the bridge was added to the
+   INI, remind the user to remove it.

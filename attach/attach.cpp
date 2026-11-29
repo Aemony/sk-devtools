@@ -1,4 +1,4 @@
-// Loads the skcon bridge, or a probe, into a game that is already running with Special K.
+// Loads the bridge, or a probe, into a game that is already running with Special K.
 //
 //   sk-attach64.exe <pid or exe name> [probe DLL]
 //
@@ -14,9 +14,9 @@
 #include <string.h>
 
 #ifdef _WIN64
-static const wchar_t* DLL_NAME = L"skcon64.dll";
+static const wchar_t* DLL_NAME = L"sk-bridge64.dll";
 #else
-static const wchar_t* DLL_NAME = L"skcon32.dll";
+static const wchar_t* DLL_NAME = L"sk-bridge32.dll";
 #endif
 
 static const SIZE_T BUF_BYTES = 1024 * sizeof (wchar_t);
@@ -166,7 +166,7 @@ int wmain (int argc, wchar_t** argv)
   {
     case 1:
       ReadProcessMemory (process, buffer, config, sizeof (config) - sizeof (wchar_t), nullptr);
-      wprintf (L"Attached. Config folder (-Dir):\n%s\n", config);
+      wprintf (L"Attached. Config folder:\n%s\n", config);
       break;
     case 2:  wprintf (L"It is already running in this game.\n");                             break;
     case 3:  wprintf (L"Could not list the game's modules.\n");                                      break;

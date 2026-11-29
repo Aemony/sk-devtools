@@ -9,7 +9,7 @@ Reference for the console inside Special K (SK), so nobody has to read its sourc
 - **Not checked:** global injection, real games, other render APIs. Apart from `TargetFPS`
   and `mem` reads, *effects* of settings are described from source, not tested.
 
-SK changes over time. Trust `skcon.ps1 -Probe` over this file when they disagree.
+SK changes over time. Trust `sk_get` without arguments over this file when they disagree.
 
 ## What it is
 
@@ -21,7 +21,7 @@ game process. Most variables point straight at SK's settings. The same table is 
 | In-game console | Toggle with Ctrl+Shift+Tab by default (`ConsoleToggle` in `[OSD.System]` of the global `osd.ini`). Needs the game window active and SK's control panel closed. Shows only the last result. Opening it also sets the platform overlay state, which may pause the game. |
 | Key macros | Any INI section whose name contains `Macro.`, with `Key=command` lines, e.g. `Ctrl+Shift+F=OSD.FPS.Show toggle`. Per-game INI, or `Global\macros.ini`. Results are discarded. |
 | `source <file>` | Runs each line of a file. Results are discarded. |
-| C++ / plug-ins | `SK_GetCommandProcessor` export; what this tool uses. |
+| C++ / plug-ins | `SK_GetCommandProcessor` export; what the [bridge](bridge.md) uses. |
 
 There is **no** pipe, socket or other remote channel in SK, and nothing is written to SK's logs.
 SK loads plug-ins only during start-up; `sk-attach` is the way into a running game (see [attach.md](attach.md)).
@@ -31,7 +31,8 @@ SK loads plug-ins only during start-up; `sk-attach` is the way into a running ga
 `name` alone, or `name arguments`. Names are **case-sensitive** (`targetfps` fails).
 
 > A bare *variable* name reads it. A bare *command* name **executes it**.
-> Use `!info <name>` (a skcon feature, not SK's) to find out which it is without running it.
+> `sk_get` of [sk-mcp](mcp.md) finds out which it is without running it, and `sk_set` and `sk_run` only take the right kind.
+> `sk_set` also refuses text that SK could not parse.
 
 | Type | Accepts |
 |---|---|
@@ -110,7 +111,7 @@ Shader stage names are case-sensitive, states are not. `Toggle` reports status 1
   (unsigned wrap-around works).
 - Types: `b` 8-bit, `s` 16-bit, `i` 32-bit, `l` 64-bit, `f` float, `d` double, `t` text.
 - Integers **print in decimal** but are **written in hex**. `mem s 0` prints 23117 (0x5A4D, `MZ`).
-- A bad address raises an access violation. SK does not guard it; skcon does.
+- A bad address raises an access violation. SK does not guard it; the bridge does.
 - From source, untested: `b` writes store a *character* rather than a hex number; `t` reads up to
   the terminating NUL into a 512-byte buffer, so long text overflows it; `t` values stop at a space.
 
@@ -246,7 +247,7 @@ and `Platform.AchievementTest` (Int).
 | Question | Try |
 |---|---|
 | Is the frame limiter or VSYNC override involved? | `TargetFPS 0`, `PresentationInterval -1`, then compare |
-| What does SK think its state is? | `skcon.ps1 -Probe` |
+| What does SK think its state is? | `sk_snapshot`, or `sk_get` without arguments |
 | Is the texture cache at fault? | `TexCache.Enable false` |
 | Is HDR processing at fault? | `HDR.Enable false` |
 | Which shader draws the broken thing? | `D3D11.ShaderMods.Toggle PS <hash> Disable`, with hashes from SK's shader tools. May race; untested |
