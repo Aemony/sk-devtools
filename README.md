@@ -4,6 +4,7 @@ Runs [Special K](https://github.com/SpecialKO/SpecialK) console commands inside 
 a script, and returns the results. Meant for troubleshooting Special K.
 
 - [docs/console.md](docs/console.md): what the console is, every known command and variable, and its quirks.
+- [docs/probes.md](docs/probes.md): probes, which hook Special K's own functions in a running game.
 - [CLAUDE.md](CLAUDE.md): short working rules for AI assistants.
 
 > Special K has no remote console. skcon is a small plug-in that reads commands from a text file
@@ -18,7 +19,7 @@ a script, and returns the results. Meant for troubleshooting Special K.
    .\build.cmd
    ```
 
-   This makes `skcon64.dll`, `skcon32.dll`, and an attacher for each.
+   This makes `skcon64.dll`, `skcon32.dll`, an attacher for each, and the symbol tool.
 
 2. Load the bridge in one of two ways.
 
@@ -56,6 +57,7 @@ It takes an exe name or a process id, and prints the config folder to use as `-D
 | 13, 14 | Could not list modules; SK was found but the bridge could not start (retry later) |
 | 15 | SK is not loaded in the game |
 | 16 | More than one SK DLL is loaded, so it refuses to guess |
+| 17, 18, 19 | Probes only: other SK build, function already hooked, hardware shadow stacks |
 
 - It uses a remote thread, which **anti-cheat treats as an attack** and some DRM may too. Never use it on online games.
 - If the game runs as administrator, so must the attacher.
@@ -89,6 +91,11 @@ Output looks like this; `kind=-` means nothing was matched, or the command didn'
 > TargetFPS 30
   status=1 kind=var result="30.0"
 ```
+
+## Probes
+
+The console only reaches what SK registered. To log or change one of SK's internal functions in a
+running game, build a probe for it: see [docs/probes.md](docs/probes.md).
 
 ## Be careful
 

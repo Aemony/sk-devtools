@@ -9,8 +9,8 @@
 // builds of SK (std::string layout differs in Debug) and must be updated if the
 // virtual function order or SK_ICommandResult changes there.
 
-#include <windows.h>
-#include <psapi.h>
+#include "common.h"
+
 #include <stdio.h>
 #include <string.h>
 #include <fstream>
@@ -146,9 +146,6 @@ static DWORD WINAPI worker (void*)
   return 0;
 }
 
-enum { ATTACH_OK = 1, ATTACH_ALREADY, ATTACH_ENUM_FAILED, ATTACH_START_FAILED,
-       ATTACH_NO_SK, ATTACH_MULTIPLE_SK };
-
 // One bridge per process, also when two copies of this DLL are loaded. Returns
 // a handle to keep open while the bridge runs, or null if one is running.
 static HANDLE claim_process (void)
@@ -184,9 +181,7 @@ static bool start (HMODULE hSpecialK)
     return false;
 
   // SK frees plug-ins on shutdown; stay mapped while the worker may be running
-  HMODULE pin;
-  GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                        (LPCWSTR)&worker, &pin);
+  pin_module ((const void*)&worker);
 
   HANDLE thread = CreateThread (nullptr, 0, worker, nullptr, 0, nullptr);
   if (! thread)
@@ -216,29 +211,11 @@ extern "C" BOOL WINAPI SKPlugIn_Init (HMODULE hSpecialK)
 extern "C" DWORD WINAPI SKCon_Attach (LPVOID out)
 {
 #pragma comment(linker, "/EXPORT:" "SKCon_Attach" "=" __FUNCDNAME__)
-  static HMODULE mods [4096];
-  DWORD          bytes = 0;
+  HMODULE     sk;
+  const DWORD found = find_special_k (&sk);
 
-  if (! K32EnumProcessModules (GetCurrentProcess (), mods, sizeof (mods), &bytes) ||
-        bytes > sizeof (mods))
-    return ATTACH_ENUM_FAILED;
-
-  HMODULE sk = nullptr;
-
-  for (DWORD i = 0; i < bytes / sizeof (HMODULE); ++i)
-  {
-    if (GetProcAddress (mods [i], "SK_GetCommandProcessor") &&
-        GetProcAddress (mods [i], "SK_GetConfigPath"))
-    {
-      if (sk)
-        return ATTACH_MULTIPLE_SK; // No way to tell which one is active
-
-      sk = mods [i];
-    }
-  }
-
-  if (! sk)
-    return ATTACH_NO_SK;
+  if (found != ATTACH_OK)
+    return found;
 
   HANDLE claim = claim_process ();
   if (! claim)
@@ -246,9 +223,7 @@ extern "C" DWORD WINAPI SKCon_Attach (LPVOID out)
 
   // SK does not know about us and will not call SKPlugIn_Shutdown, so it must
   // not be unmapped while the worker can still call into it.
-  HMODULE pin;
-  if (! GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                              (LPCWSTR)sk, &pin) || ! start (sk))
+  if (! pin_module (sk) || ! start (sk))
   {
     CloseHandle (claim); // So that a later attempt is possible
     return ATTACH_START_FAILED;

@@ -1,6 +1,8 @@
-// Loads the skcon bridge into a game that is already running with Special K.
+// Loads the skcon bridge, or a probe, into a game that is already running with Special K.
 //
-//   skcon-attach64.exe <pid or exe name>
+//   skcon-attach64.exe <pid or exe name> [probe DLL]
+//
+// With a DLL, loads that probe (see docs/probes.md) instead of the bridge.
 //
 // Debugging aid for single-player games: it uses a remote thread, which
 // anti-cheat software treats as an attack.
@@ -74,9 +76,9 @@ static bool remote_call (HANDLE process, void* function, void* arg, DWORD* resul
 
 int wmain (int argc, wchar_t** argv)
 {
-  if (argc != 2)
+  if (argc < 2 || argc > 3)
   {
-    wprintf (L"Usage: %s <pid or exe name>\n", argv [0]);
+    wprintf (L"Usage: %s <pid or exe name> [probe DLL]\n", argv [0]);
     return 1;
   }
 
@@ -84,13 +86,26 @@ int wmain (int argc, wchar_t** argv)
   if (! pid) return 1;
 
   wchar_t dll [MAX_PATH] = { };
-  GetModuleFileNameW (nullptr, dll, MAX_PATH);
-  wchar_t* slash = wcsrchr (dll, L'\\');
-  if (! slash || wcscpy_s (slash + 1, MAX_PATH - (slash + 1 - dll), DLL_NAME) != 0 ||
-      GetFileAttributesW (dll) == INVALID_FILE_ATTRIBUTES)
+
+  if (argc == 3)
   {
-    wprintf (L"%s must be next to this program.\n", DLL_NAME);
-    return 1;
+    GetFullPathNameW (argv [2], MAX_PATH, dll, nullptr);
+    if (GetFileAttributesW (dll) == INVALID_FILE_ATTRIBUTES)
+    {
+      wprintf (L"%s does not exist.\n", dll);
+      return 1;
+    }
+  }
+  else
+  {
+    GetModuleFileNameW (nullptr, dll, MAX_PATH);
+    wchar_t* slash = wcsrchr (dll, L'\\');
+    if (! slash || wcscpy_s (slash + 1, MAX_PATH - (slash + 1 - dll), DLL_NAME) != 0 ||
+        GetFileAttributesW (dll) == INVALID_FILE_ATTRIBUTES)
+    {
+      wprintf (L"%s must be next to this program.\n", DLL_NAME);
+      return 1;
+    }
   }
 
   HANDLE process = OpenProcess (PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
@@ -146,18 +161,21 @@ int wmain (int argc, wchar_t** argv)
 
   wchar_t config [1024] = { };
 
-  // Must match the enum in skcon.cpp
+  // Must match the enum in common.h
   switch (result)
   {
     case 1:
       ReadProcessMemory (process, buffer, config, sizeof (config) - sizeof (wchar_t), nullptr);
       wprintf (L"Attached. Config folder (-Dir):\n%s\n", config);
       break;
-    case 2:  wprintf (L"The bridge is already running in this game.\n");                             break;
+    case 2:  wprintf (L"It is already running in this game.\n");                             break;
     case 3:  wprintf (L"Could not list the game's modules.\n");                                      break;
-    case 4:  wprintf (L"Special K was found, but the bridge could not start (still starting up?).\n"); break;
+    case 4:  wprintf (L"Special K was found, but it could not start (still starting up?).\n"); break;
     case 5:  wprintf (L"Special K is not loaded in this game.\n");                                   break;
     case 6:  wprintf (L"More than one Special K DLL is loaded; cannot tell which is active.\n");      break;
+    case 7:  wprintf (L"The probe is for another Special K build, or the function has changed.\n");     break;
+    case 8:  wprintf (L"The function is already hooked.\n");                                          break;
+    case 9:  wprintf (L"This game uses hardware shadow stacks; build the probe without -Leave.\n");     break;
     default: wprintf (L"Unexpected result %lu.\n", result);                                          break;
   }
 
