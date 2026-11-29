@@ -1,6 +1,6 @@
 // Looks up symbols in a Special K DLL's PDB (next to the DLL).
 //
-//   skcon-sym.exe <path to SpecialK64.dll or SpecialK32.dll> <name or * pattern>...
+//   sk-sym.exe <path to SpecialK64.dll or SpecialK32.dll> <name or * pattern>...
 //
 // Prints the DLL's identity, then one line per match:
 //   <rva> size=<n> tag=<5 function, 7 data> bytes=<first 8 bytes in the file> <name>

@@ -1,6 +1,6 @@
 // Special K console bridge (debugging aid).
 //
-// Loaded by SK as a plug-in, or into a running game by attach.cpp. Polls <SK config path>/skcon.in.txt, runs each
+// Loaded by SK as a plug-in, or into a running game by sk-attach. Polls <SK config path>/skcon.in.txt, runs each
 // line through SK's command processor and appends the results to
 // skcon.out.txt, ending every batch with "--end--". Lines of the form
 // "!info <name>" are handled by the bridge and only look the name up.
@@ -9,7 +9,7 @@
 // builds of SK (std::string layout differs in Debug) and must be updated if the
 // virtual function order or SK_ICommandResult changes there.
 
-#include "common.h"
+#include "../common/common.h"
 
 #include <stdio.h>
 #include <string.h>

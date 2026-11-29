@@ -24,7 +24,7 @@ game process. Most variables point straight at SK's settings. The same table is 
 | C++ / plug-ins | `SK_GetCommandProcessor` export; what this tool uses. |
 
 There is **no** pipe, socket or other remote channel in SK, and nothing is written to SK's logs.
-SK loads plug-ins only during start-up; skcon's attacher is the way into a running game.
+SK loads plug-ins only during start-up; `sk-attach` is the way into a running game (see [attach.md](attach.md)).
 
 ## Syntax
 
@@ -270,5 +270,5 @@ Only inside the game process, and only with Release builds of SK (the `std::stri
   (word, arguments, result), `int` status.
 - `AddCommand` and `AddVariable` take ownership of the pointer and return null if the name exists.
   Plug-ins can add their own (not tried). `SK_CreateVar` is exported for this.
-- There is no way to enumerate names. `names.txt` lists the known ones.
+- There is no way to enumerate names. `console/names.txt` lists the known ones.
 - Names are registered during start-up, some only when a feature is first used, so a lookup can fail early on.

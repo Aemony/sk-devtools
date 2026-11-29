@@ -1,6 +1,6 @@
 // Loads the skcon bridge, or a probe, into a game that is already running with Special K.
 //
-//   skcon-attach64.exe <pid or exe name> [probe DLL]
+//   sk-attach64.exe <pid or exe name> [probe DLL]
 //
 // With a DLL, loads that probe (see docs/probes.md) instead of the bridge.
 //
@@ -122,7 +122,7 @@ int wmain (int argc, wchar_t** argv)
   IsWow64Process (process,              &game_wow);
   if (self_wow != game_wow)
   {
-    wprintf (L"The game is %s; use skcon-attach%s.exe.\n", game_wow ? L"32-bit" : L"64-bit",
+    wprintf (L"The game is %s; use sk-attach%s.exe.\n", game_wow ? L"32-bit" : L"64-bit",
                                                             game_wow ? L"32" : L"64");
     return 1;
   }

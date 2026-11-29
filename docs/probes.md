@@ -17,7 +17,7 @@ possible. Probes are for when the state cannot be reproduced, or a rebuild hides
 2. Find the function. `*` is a wildcard:
 
    ```powershell
-   .\skcon-sym.exe 'C:\path\to\SpecialK64.dll' '*Limiter*'
+   .\bin\sk-sym.exe 'C:\path\to\SpecialK64.dll' '*Limiter*'
    ```
 
    No line with `tag=5` means the function was inlined or removed: hook one that calls it.
@@ -41,7 +41,7 @@ possible. Probes are for when the state cannot be reproduced, or a rebuild hides
 5. Load it with the command that prints, e.g.:
 
    ```powershell
-   .\skcon-attach64.exe game.exe 'C:\path\to\probe-wait-....dll'
+   .\bin\sk-attach64.exe game.exe 'C:\path\to\probe-wait-....dll'
    ```
 
 6. Read `skprobe.log` in the printed config folder. It is flushed every second.

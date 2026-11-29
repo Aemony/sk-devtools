@@ -2,7 +2,7 @@
 // probe's .inl file. new-probe.ps1 generates target.h and builds this.
 
 #include "probe.h"
-#include "../common.h"
+#include "../common/common.h"
 #include "target.h"
 
 #include <stdarg.h>
@@ -373,7 +373,7 @@ static DWORD WINAPI worker (void*)
   return 0;
 }
 
-// Called by skcon-attach on a remote thread. The argument is a buffer of 1024
+// Called by sk-attach on a remote thread. The argument is a buffer of 1024
 // wchar_t that receives SK's config path.
 extern "C" DWORD WINAPI SKCon_Attach (LPVOID out)
 {

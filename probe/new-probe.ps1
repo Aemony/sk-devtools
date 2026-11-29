@@ -16,8 +16,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$sym = Join-Path $PSScriptRoot '..\skcon-sym.exe'
-if (-not (Test-Path -LiteralPath $sym)) { throw 'Run build.cmd first (skcon-sym.exe is missing).' }
+$sym = Join-Path $PSScriptRoot '..\bin\sk-sym.exe'
+if (-not (Test-Path -LiteralPath $sym)) { throw 'Run build.cmd first (sk-sym.exe is missing).' }
 
 $Dll       = (Resolve-Path -LiteralPath $Dll).Path
 $Callbacks = (Resolve-Path -LiteralPath $Callbacks).Path
@@ -39,7 +39,7 @@ $functions = @($lines | Select-Object -Skip 1 | Where-Object { $_ -match ' tag=5
 if ($Rva) { $functions = @($functions | Where-Object { [Convert]::ToUInt32(($_ -split ' ')[0], 16) -eq [Convert]::ToUInt32($Rva, 16) }) }
 
 if ($functions.Count -eq 0) {
-  throw "No function matches '$Symbol' $Rva. It may be inlined (hook a caller), or the name is not exact: try skcon-sym.exe with a * pattern."
+  throw "No function matches '$Symbol' $Rva. It may be inlined (hook a caller), or the name is not exact: try sk-sym.exe with a * pattern."
 }
 $rvas = @($functions | ForEach-Object { ($_ -split ' ')[0] } | Select-Object -Unique)
 if ($rvas.Count -gt 1) {
@@ -97,5 +97,5 @@ if ($LASTEXITCODE -ne 0) { throw "Build failed:`n$($log -join "`n")" }
 $bits = if ($x64) { 64 } else { 32 }
 Write-Output "Probe for $name (sk+$rva), $bits-bit:"
 Write-Output $dllOut
-Write-Output "Load it with: skcon-attach$bits.exe <pid or exe name> `"$dllOut`""
+Write-Output "Load it with: bin\sk-attach$bits.exe <pid or exe name> `"$dllOut`""
 Write-Output "Stop it by creating skprobe.$id.stop in the game's SK config folder; results are in skprobe.log there."

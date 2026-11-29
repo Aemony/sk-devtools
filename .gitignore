@@ -1,7 +1,5 @@
-obj32/
-obj64/
-*.dll
-*.exe
+bin/
+obj/
 probe/out/
 skprobe.*
 skcon.*.txt
