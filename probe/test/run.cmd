@@ -2,7 +2,9 @@
 rem Builds and runs the stub tests for both architectures.
 setlocal
 set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"
-for /f "usebackq delims=" %%i in (`vswhere.exe -latest -prerelease -products * -property installationPath`) do set "VS=%%i"
+set "VS="
+for /f "usebackq delims=" %%i in (`vswhere.exe -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+if not defined VS echo No Visual Studio with the C++ x64/x86 build tools was found & exit /b 1
 cd /d "%~dp0"
 if not exist ..\out\test mkdir ..\out\test
 for %%l in (0 1) do (

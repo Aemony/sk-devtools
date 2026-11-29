@@ -76,7 +76,8 @@ $($defines -join "`n")
 "@ | Set-Content -LiteralPath (Join-Path $work 'target.h') -Encoding ascii
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-$vs      = & $vswhere -latest -prerelease -products * -property installationPath
+$vs      = & $vswhere -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $vs) { throw 'No Visual Studio with the C++ x64/x86 build tools was found' }
 $arch    = if ($x64) { 'x64' } else { 'x86' }
 $dllOut  = Join-Path $work "probe-$id.dll"
 $asm     = if ($x64) { "ml64 /nologo /c /Fo`"$work\stub64.obj`" `"$PSScriptRoot\stub64.asm`" || exit /b 1" } else { 'rem' }

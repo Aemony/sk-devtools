@@ -3,8 +3,9 @@ rem Builds every tool into bin: the bridge and attacher for both
 rem architectures, and the symbol tool and MCP server. Probes are built by probe\new-probe.ps1.
 setlocal
 set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"
-for /f "usebackq delims=" %%i in (`vswhere.exe -latest -prerelease -products * -property installationPath`) do set "VS=%%i"
-if not defined VS echo Visual Studio not found & exit /b 1
+set "VS="
+for /f "usebackq delims=" %%i in (`vswhere.exe -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+if not defined VS echo No Visual Studio with the C++ x64/x86 build tools was found & exit /b 1
 cd /d "%~dp0"
 if not exist bin mkdir bin
 call :one x64 64 || exit /b 1

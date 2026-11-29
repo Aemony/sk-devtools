@@ -95,7 +95,8 @@ if any(work.iterdir()): sys.exit('The work folder must be empty')
 shutil.copy(dll, work / 'dxgi.dll')
 
 vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio' / 'Installer' / 'vswhere.exe'
-vs = subprocess.check_output([vswhere, '-latest', '-prerelease', '-products', '*', '-property', 'installationPath'], text=True).strip()
+vs = subprocess.check_output([vswhere, '-latest', '-prerelease', '-products', '*', '-requires',
+                              'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], text=True).strip()
 (work / 'b.cmd').write_text(f'''@set "PATH={vswhere.parent};%PATH%"
 @call "{vs}/VC/Auxiliary/Build/vcvarsall.bat" {"x64" if x64 else "x86"} >nul
 @cl /nologo /utf-8 /O2 /MT "{Path(__file__).resolve().with_name("app.cpp")}" /Fe{EXE} >nul
