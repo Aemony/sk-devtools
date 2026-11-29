@@ -11,8 +11,10 @@ Rules:
 3. **Ask the user before** anything in "Avoid unless you mean it" in the docs, and any `mem` write.
 4. **Verify effects separately.** Compare the returned value, then check the behaviour (fps, log, screenshot).
 5. Names are case-sensitive. `kind=-` with `status=0` is usually a typo or a feature not yet initialised.
-6. The game may run on another machine. Then give the user the command file and ask for `skcon.out.txt`.
-7. SK changes: if a lookup fails for a documented name, check the `AddVariable`/`AddCommand` calls in
+6. `skcon-attach64.exe <pid or exe>` (or `32`) attaches to a running game. Ask the user first, and never use it
+   on online games or ones with anti-cheat. It cannot be undone until the game closes.
+7. The game may run on another machine. Then give the user the command file and ask for `skcon.out.txt`.
+8. SK changes: if a lookup fails for a documented name, check the `AddVariable`/`AddCommand` calls in
    SK's source, and update `names.txt` and `docs/console.md`.
 
 If you change `skcon.cpp`, keep the structs in step with SK's `include/SpecialK/command.h` and test both architectures.

@@ -18,9 +18,13 @@ a script, and returns the results. Meant for troubleshooting Special K.
    .\build.cmd
    ```
 
-   This makes `skcon64.dll` and `skcon32.dll`.
+   This makes `skcon64.dll`, `skcon32.dll`, and an attacher for each.
 
-2. With the game closed, add this to the game's SK INI (`skcon32.dll` and `Win32` for 32-bit games):
+2. Load the bridge in one of two ways.
+
+### Through the INI
+
+1. With the game closed, add this to the game's SK INI (`skcon32.dll` and `Win32` for 32-bit games):
 
    ```ini
    [Import.SKCon]
@@ -30,7 +34,33 @@ a script, and returns the results. Meant for troubleshooting Special K.
    Architecture=x64
    ```
 
-3. Start the game. SK's log should say `Plug-In Init Success (skcon64.dll)`.
+2. Start the game. SK's log should say `Plug-In Init Success (skcon64.dll)`.
+
+### Into a running game
+
+For a game that is already running with SK. Nothing is added to any INI. Use `skcon-attach32.exe`
+for 32-bit games, and keep it next to its DLL.
+
+```powershell
+.\skcon-attach64.exe game.exe
+```
+
+It takes an exe name or a process id, and prints the config folder to use as `-Dir`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Attached |
+| 1 | Bad arguments, no single matching process, wrong bitness, or the DLL is missing |
+| 2 | Could not access the game, or a remote thread failed |
+| 12 | The bridge is already running there |
+| 13, 14 | Could not list modules; SK was found but the bridge could not start (retry later) |
+| 15 | SK is not loaded in the game |
+| 16 | More than one SK DLL is loaded, so it refuses to guess |
+
+- It uses a remote thread, which **anti-cheat treats as an attack** and some DRM may too. Never use it on online games.
+- If the game runs as administrator, so must the attacher.
+- There is no detach. The bridge, and SK's own DLL, stay loaded until the game closes, so SK cannot
+  be fully ejected from that game any more. SK ejecting itself while attached is untested.
 
 ## Use
 
@@ -66,11 +96,13 @@ Output looks like this; `kind=-` means nothing was matched, or the command didn'
 - Changed values are **saved to INI** on exit, and `OSD.*` and `Platform.*` are shared by **all** games.
 - Check the returned value; `status=1` does not prove a value was accepted.
 - Anyone who can write to that folder can run commands, including memory writes into the game.
-  Remove `[Import.SKCon]` when done. Don't use it in games with anti-cheat or online play.
+  Remove `[Import.SKCon]` when done (an attached bridge goes away when the game closes). Don't use it in games with anti-cheat or online play.
 
 ## Tested
 
-x64 and 32-bit, Release builds of SK (26.11.26, 26.11.4.1) as a local `dxgi.dll` in a small D3D11 app.
+x64 and 32-bit, Release builds of SK (26.11.26, 26.11.4.1) as a local `dxgi.dll` in a small D3D11 app,
+with both ways of loading. The attacher's refusals (no SK, two SK DLLs, already running, wrong bitness)
+and keeping SK's DLL loaded were tested too, the SK DLL cases with stand-in DLLs.
 
 Not tested: global injection, real games, other render APIs. Debug builds of SK are not supported.
 

@@ -1,6 +1,6 @@
 // Special K console bridge (debugging aid).
 //
-// Loaded by SK as a plug-in. Polls <SK config path>/skcon.in.txt, runs each
+// Loaded by SK as a plug-in, or into a running game by attach.cpp. Polls <SK config path>/skcon.in.txt, runs each
 // line through SK's command processor and appends the results to
 // skcon.out.txt, ending every batch with "--end--". Lines of the form
 // "!info <name>" are handled by the bridge and only look the name up.
@@ -10,6 +10,7 @@
 // virtual function order or SK_ICommandResult changes there.
 
 #include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <string.h>
 #include <fstream>
@@ -145,17 +146,42 @@ static DWORD WINAPI worker (void*)
   return 0;
 }
 
-extern "C" BOOL WINAPI SKPlugIn_Init (HMODULE hSpecialK)
+enum { ATTACH_OK = 1, ATTACH_ALREADY, ATTACH_ENUM_FAILED, ATTACH_START_FAILED,
+       ATTACH_NO_SK, ATTACH_MULTIPLE_SK };
+
+// One bridge per process, also when two copies of this DLL are loaded. Returns
+// a handle to keep open while the bridge runs, or null if one is running.
+static HANDLE claim_process (void)
 {
-#pragma comment(linker, "/EXPORT:" "SKPlugIn_Init" "=" __FUNCDNAME__)
+  wchar_t name [64];
+  swprintf_s (name, L"Local\\skcon-%lu", GetCurrentProcessId ());
+
+  HANDLE mutex = CreateMutexW (nullptr, FALSE, name);
+
+  if (mutex && GetLastError () == ERROR_ALREADY_EXISTS)
+  {
+    CloseHandle (mutex);
+    mutex = nullptr;
+  }
+
+  return mutex;
+}
+
+static bool start (HMODULE hSpecialK)
+{
   auto get_proc = (Proc*          (__stdcall*)(void))GetProcAddress (hSpecialK, "SK_GetCommandProcessor");
   auto get_path = (const wchar_t* (__stdcall*)(void))GetProcAddress (hSpecialK, "SK_GetConfigPath");
 
   if (! get_proc || ! get_path)
-    return FALSE;
+    return false;
+
+  const wchar_t* path = get_path ();
 
   g_proc = get_proc ();
-  g_dir  = get_path ();
+  g_dir  = path ? path : L"";
+
+  if (! g_proc || g_dir.empty ())
+    return false;
 
   // SK frees plug-ins on shutdown; stay mapped while the worker may be running
   HMODULE pin;
@@ -164,10 +190,74 @@ extern "C" BOOL WINAPI SKPlugIn_Init (HMODULE hSpecialK)
 
   HANDLE thread = CreateThread (nullptr, 0, worker, nullptr, 0, nullptr);
   if (! thread)
-    return FALSE;
+    return false;
 
   CloseHandle (thread);
-  return TRUE;
+  return true;
+}
+
+// Called by SK when loaded through [Import.*]
+extern "C" BOOL WINAPI SKPlugIn_Init (HMODULE hSpecialK)
+{
+#pragma comment(linker, "/EXPORT:" "SKPlugIn_Init" "=" __FUNCDNAME__)
+  HANDLE claim = claim_process ();
+  if (! claim)
+    return FALSE;
+
+  if (start (hSpecialK))
+    return TRUE;
+
+  CloseHandle (claim); // So that a later attempt is possible
+  return FALSE;
+}
+
+// Called by the attacher on a remote thread. The argument is a buffer of 1024
+// wchar_t that receives SK's config path.
+extern "C" DWORD WINAPI SKCon_Attach (LPVOID out)
+{
+#pragma comment(linker, "/EXPORT:" "SKCon_Attach" "=" __FUNCDNAME__)
+  static HMODULE mods [4096];
+  DWORD          bytes = 0;
+
+  if (! K32EnumProcessModules (GetCurrentProcess (), mods, sizeof (mods), &bytes) ||
+        bytes > sizeof (mods))
+    return ATTACH_ENUM_FAILED;
+
+  HMODULE sk = nullptr;
+
+  for (DWORD i = 0; i < bytes / sizeof (HMODULE); ++i)
+  {
+    if (GetProcAddress (mods [i], "SK_GetCommandProcessor") &&
+        GetProcAddress (mods [i], "SK_GetConfigPath"))
+    {
+      if (sk)
+        return ATTACH_MULTIPLE_SK; // No way to tell which one is active
+
+      sk = mods [i];
+    }
+  }
+
+  if (! sk)
+    return ATTACH_NO_SK;
+
+  HANDLE claim = claim_process ();
+  if (! claim)
+    return ATTACH_ALREADY;
+
+  // SK does not know about us and will not call SKPlugIn_Shutdown, so it must
+  // not be unmapped while the worker can still call into it.
+  HMODULE pin;
+  if (! GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                              (LPCWSTR)sk, &pin) || ! start (sk))
+  {
+    CloseHandle (claim); // So that a later attempt is possible
+    return ATTACH_START_FAILED;
+  }
+
+  if (out)
+    wcsncpy_s ((wchar_t*)out, 1024, g_dir.c_str (), _TRUNCATE);
+
+  return ATTACH_OK;
 }
 
 extern "C" BOOL WINAPI SKPlugIn_Shutdown (LPVOID)

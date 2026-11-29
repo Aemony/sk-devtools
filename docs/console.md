@@ -24,6 +24,7 @@ game process. Most variables point straight at SK's settings. The same table is 
 | C++ / plug-ins | `SK_GetCommandProcessor` export; what this tool uses. |
 
 There is **no** pipe, socket or other remote channel in SK, and nothing is written to SK's logs.
+SK loads plug-ins only during start-up; skcon's attacher is the way into a running game.
 
 ## Syntax
 

@@ -1,4 +1,5 @@
 obj32/
 obj64/
 *.dll
+*.exe
 skcon.*.txt
