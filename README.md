@@ -47,8 +47,8 @@ claude plugin install sk-devtools@sk-devtools
 ```
 
 With the GitHub repository, use `<owner>/sk-devtools` in place of the path in the first command. New sessions then have the
-skills and the server. Build the clone **before** installing from it: the installed copy has the `bin` of that moment. An
-installed copy from GitHub has none: run `build.cmd` in it, or build a clone and use that. The server cannot start without.
+skills and the server. A plugin installed from a clone runs from that clone: keep it there, and build it. An installed
+copy from GitHub has no `bin`: run `build.cmd` in it, or build a clone and use that. The server cannot start without.
 
 To try it for one session without installing, run this from your project's folder:
 

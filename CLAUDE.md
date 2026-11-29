@@ -24,7 +24,7 @@
 - After changing `bridge`, `mcp` or `attach`, run `mcp\test\test.py` with both architectures. Back SK's global `osd.ini` up
   first and put it back after: SK saves its widget layout there, to fit the test window.
 - Keep `PROTOCOL` in `bridge/bridge.cpp` and `mcp/server.cpp` in step, and the versions in `mcp/server.cpp` and `plugin.json`.
-  Raise the version with every release: an installed plugin stays as it is until then.
+  Raise the version with every release, for copies installed from GitHub.
 - Keep the structs in `bridge/bridge.cpp` in step with SK's `include/SpecialK/command.h`, and test both architectures.
 - Keep the results in `common/common.h` and the messages in `attach/attach.cpp` in step.
 - If a documented console name is gone, check SK's `AddVariable`/`AddCommand` calls, and update
