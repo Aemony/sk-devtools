@@ -1,0 +1,14 @@
+{
+  "name": "sk-devtools",
+  "description": "Tools and skills for troubleshooting and developing Special K",
+  "owner": {
+    "name": "Aemony"
+  },
+  "plugins": [
+    {
+      "name": "sk-devtools",
+      "source": "./",
+      "description": "Tools and skills for troubleshooting and developing Special K"
+    }
+  ]
+}

@@ -30,7 +30,22 @@ Needs Visual Studio with the C++ tools. Everything goes into `bin`:
 
 ## Skills for AI assistants
 
-`skills` has one folder per skill, and the repository doubles as a Claude Code plugin:
+`skills` has one folder per skill, and the repository doubles as a Claude Code plugin and marketplace.
+
+Install it once, in a terminal, from a clone of this repository:
+
+```powershell
+claude plugin marketplace add C:\path\to\sk-devtools
+```
+
+```powershell
+claude plugin install sk-devtools@sk-devtools
+```
+
+With the GitHub repository, use `<owner>/sk-devtools` in place of the path in the first command. New sessions then have the
+skills. An installed copy from GitHub has no `bin`; run `build.cmd` in it, or build a clone and use that.
+
+To try it for one session without installing, run this from your project's folder:
 
 ```powershell
 claude --plugin-dir C:\path\to\sk-devtools
