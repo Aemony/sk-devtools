@@ -4,12 +4,12 @@
 
 ## Rules
 
-1. **Ask the user before** attaching to a game (`sk_attach` asks by itself; never add `--allow` unless the user says so), loading a probe, writing memory (`mem` with a value), or using
+1. **Ask the user before** attaching to a game (`sk_attach` asks by itself; never add `--allow` unless the user says so), loading a probe, writing memory (`sk_write`, or `mem` with a value), or using
    anything in "Avoid unless you mean it" in [docs/console.md](docs/console.md).
 2. **Never** attach to online games or games with anti-cheat.
 3. **Look before you change.** `sk_get` never executes anything; `sk_run` does.
    Start probes enter-only and observing.
-4. **Restore.** `sk_detach` when done: it undoes `sk_set`. If the game closes first, the changes persist to INI. `OSD.*` and `Platform.*` go to the user's *global* config,
+4. **Restore.** `sk_detach` when done: it undoes `sk_set` and `sk_write`. If the game closes first, the changes persist to INI. `OSD.*` and `Platform.*` go to the user's *global* config,
    even when testing with a throwaway app and a local SK DLL. Use read-only tests where possible.
 5. **Verify effects separately** from the returned value: fps, log, screenshot. `status=1` is not proof.
 6. **Say what is untested.** Real games and global injection have not been tested; see each document.
@@ -21,7 +21,7 @@
 
 - `build.cmd` builds everything into `bin`. A DLL loaded in a running game cannot be overwritten.
 - After changing anything under `probe`, run `probe\test\run.cmd`.
-- After changing `bridge`, `mcp` or `attach`, run `mcp\test\test.py` with both architectures. Back SK's global `osd.ini` up
+- After changing `bridge`, `mcp` or `attach`, run `mcp\test\test.py` and `mcp\test\memory.ps1` with both architectures. Back SK's global `osd.ini` up
   first and put it back after: SK saves its widget layout there, to fit the test window.
 - Keep `PROTOCOL` in `bridge/bridge.cpp` and `mcp/server.cpp` in step, and the versions in `mcp/server.cpp` and `plugin.json`.
   Raise the version with every release, for copies installed from GitHub.

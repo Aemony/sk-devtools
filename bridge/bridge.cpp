@@ -5,7 +5,7 @@
 // both ways, is a 4-byte length and that many bytes of JSON.
 //
 // Settings changed through "set" are put back when the client disconnects, unless it
-// asked to keep them. docs/bridge.md describes this and the operations.
+// asked to keep them, and so is memory written through "poke". docs/bridge.md describes this and the operations.
 //
 // The console structs below mirror include/SpecialK/command.h. They only match RELEASE
 // builds of SK (std::string layout differs in Debug) and must be updated if the
@@ -33,7 +33,7 @@
 
 using json = nlohmann::json;
 
-static const int   PROTOCOL    = 1;       // Must match mcp/server.cpp
+static const int   PROTOCOL    = 2;       // Must match mcp/server.cpp
 static const DWORD MAX_MESSAGE = 4 << 20;
 
 struct Result;
@@ -332,6 +332,180 @@ static json undo_all (bool leftovers, const std::vector <std::string>* only)
   return report;
 }
 
+// ---- Memory -------------------------------------------------------------------
+
+// Writes to the game's memory. Only in this process, as they end with it.
+struct Patch
+{
+  uintptr_t          address;
+  std::vector <BYTE> before, last;
+};
+
+static std::vector <Patch> g_patches;
+
+// No C++ objects in here, so that SEH is usable
+static bool guarded_copy (void* to, const void* from, size_t bytes)
+{
+  __try
+  {
+    // In one go where the processor can do that, as the game may be using it
+    switch (bytes)
+    {
+      case 1:  *(volatile BYTE      *)to = *(const volatile BYTE      *)from; break;
+      case 2:  *(volatile WORD      *)to = *(const volatile WORD      *)from; break;
+      case 4:  *(volatile DWORD     *)to = *(const volatile DWORD     *)from; break;
+#ifdef _WIN64
+      case 8:  *(volatile ULONGLONG *)to = *(const volatile ULONGLONG *)from; break;
+#endif
+      default: memcpy (to, from, bytes);
+    }
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool peek (uintptr_t address, std::vector <BYTE>& bytes)
+{
+  return guarded_copy (bytes.data (), (const void *)address, bytes.size ());
+}
+
+static bool poke (uintptr_t address, const std::vector <BYTE>& bytes)
+{
+  MEMORY_BASIC_INFORMATION info = { };
+  if (! VirtualQuery ((const void *)address, &info, sizeof (info)) || info.State != MEM_COMMIT ||
+      (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+      address + bytes.size () > (uintptr_t)info.BaseAddress + info.RegionSize)
+    return false;
+
+  const DWORD writable   = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY,
+              executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+  const bool  change     = ! (info.Protect & writable);
+
+  DWORD old = 0;
+  if (change && ! VirtualProtect ((void *)address, bytes.size (),
+                                    (info.Protect & executable) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &old))
+    return false;
+
+  const bool ok = guarded_copy ((void *)address, bytes.data (), bytes.size ());
+
+  if (change) VirtualProtect ((void *)address, bytes.size (), old, &old);
+  if (info.Protect & executable) FlushInstructionCache (GetCurrentProcess (), (const void *)address, bytes.size ());
+  return ok;
+}
+
+static std::string hex (const std::vector <BYTE>& bytes)
+{
+  std::string s;
+  char        c [4];
+  for (BYTE b : bytes) { sprintf_s (c, "%02x", b); s += c; }
+  return s;
+}
+
+static std::vector <BYTE> unhex (const std::string& s)
+{
+  if (s.empty () || s.size () % 2 || s.size () > 512 || s.find_first_not_of ("0123456789abcdefABCDEF") != std::string::npos)
+    throw Error { "Between 1 and 256 bytes can be written at a time" };
+
+  std::vector <BYTE> bytes;
+  for (size_t i = 0; i < s.size (); i += 2) bytes.push_back ((BYTE)strtoul (s.substr (i, 2).c_str (), nullptr, 16));
+  return bytes;
+}
+
+static std::string address_text (uintptr_t a)
+{
+  char s [32];
+  sprintf_s (s, "0x%llx", (unsigned long long)a);
+  return s;
+}
+
+static json describe_patches (void)
+{
+  json list = json::array ();
+  for (auto& p : g_patches)
+    list.push_back ({ { "address", address_text (p.address) }, { "before", hex (p.before) }, { "changed_to", hex (p.last) } });
+  return list;
+}
+
+// Puts memory back, the newest first. What failed stays, so that it can be tried again.
+static json undo_patches (void)
+{
+  json report = json::array ();
+
+  for (size_t i = g_patches.size (); i-- > 0;)
+  {
+    const Patch p   = g_patches [i];
+    json        r   = { { "address", address_text (p.address) }, { "before", hex (p.before) } };
+    std::vector <BYTE> now (p.before.size ());
+    bool        done = true;
+
+    if (! peek (p.address, now))                                  { r ["result"] = "failed: not readable any more"; done = false; }
+    else if (now == p.before)                                       r ["result"] = "already back";
+    else if (now != p.last)                                       { r ["result"] = "skipped: something else has changed it since"; r ["now"] = hex (now); }
+    else if (! poke (p.address, p.before) || ! peek (p.address, now) || now != p.before)
+                                                                  { r ["result"] = "failed: the memory did not change back"; done = false; }
+    else                                                            r ["result"] = "restored";
+
+    if (done) g_patches.erase (g_patches.begin () + i);
+    report.push_back (r);
+  }
+  return report;
+}
+
+static json op_poke (const json& q)
+{
+  std::vector <Patch> todo;
+
+  // All of it is checked before any of it is written
+  for (auto& w : q.at ("writes"))
+  {
+    Patch p;
+    const unsigned long long a = strtoull (w.at ("address").get <std::string> ().c_str (), nullptr, 16);
+    p.address = (uintptr_t)a;
+    p.last    = unhex (w.at ("bytes"));
+    p.before.resize (p.last.size ());
+
+    if (a != p.address || ! peek (p.address, p.before)) throw Error { "Not readable: " + address_text (p.address) + ". Nothing was written" };
+
+    for (auto* list : { &g_patches, &todo })
+      for (auto& o : *list)
+        if (p.address < o.address + o.last.size () && o.address < p.address + p.last.size () &&
+            (list == &todo || o.address != p.address || o.last.size () != p.last.size ()))
+          throw Error { "The write at " + address_text (p.address) + " overlaps another one of a different address or size. "
+                        "Nothing was written" };
+    todo.push_back (p);
+  }
+
+  if (todo.empty () || todo.size () + g_patches.size () > 1000) throw Error { "Too many writes, or none" };
+
+  json out = json::array ();
+  for (auto& p : todo)
+  {
+    json r = { { "address", address_text (p.address) }, { "before", hex (p.before) } };
+
+    auto it = std::find_if (g_patches.begin (), g_patches.end (), [&](const Patch& o) { return o.address == p.address; });
+    const bool ours = it == g_patches.end ();
+    if (ours) { g_patches.push_back (p); it = g_patches.end () - 1; }
+
+    if (! poke (p.address, p.last))
+    {
+      if (ours) g_patches.erase (it);
+      r ["error"] = "Could not write; earlier writes of this call stand";
+      out.push_back (r);
+      break;
+    }
+
+    it->last = p.last;
+
+    std::vector <BYTE> after (p.last.size ());
+    if (peek (p.address, after)) r ["after"] = hex (after);
+    if (it->last == it->before) g_patches.erase (it);
+    out.push_back (r);
+  }
+  return { { "writes", out } };
+}
+
+static json op_unpoke (const json&) { return { { "restored", undo_patches () } }; }
+
 // ---- Operations ---------------------------------------------------------------
 
 static json op_get (const json& q)
@@ -425,7 +599,12 @@ static json op_frames (const json& q)
   QueryPerformanceFrequency (&f);
   QueryPerformanceCounter   (&a);
   const unsigned long long first = frames ();
-  Sleep (ms);
+  do // Special K hooks Sleep, and can return from it early
+  {
+    Sleep (10);
+    QueryPerformanceCounter (&b);
+  }
+  while ((b.QuadPart - a.QuadPart) * 1000 < ms * f.QuadPart);
   const unsigned long long drawn = frames () - first;
   QueryPerformanceCounter   (&b);
 
@@ -519,6 +698,38 @@ static json op_graphics (const json&)
   return r;
 }
 
+// Text only, with a limit on how often, so that it cannot get in the player's way
+static json op_notify (const json& q)
+{
+  auto create = (int (__stdcall*)(const char*, int, const char*, const char*, DWORD))GetProcAddress (g_sk, "SKX_CreateNotification");
+  if (! create) throw Error { "This Special K cannot show notifications for tools (it does not export SKX_CreateNotification)" };
+
+  auto clean = [](std::string s, size_t most)
+  {
+    if (s.size () > most)
+    {
+      s.resize (most);
+      while (! s.empty () && (s.back () & 0xC0) == 0x80) s.pop_back (); // Not half a character
+      if (! s.empty () && (s.back () & 0x80)) s.pop_back ();
+    }
+    for (auto& c : s) if ((unsigned char)c < ' ' && c != '\n') c = ' ';
+    return s;
+  };
+
+  const std::string id   = "sk-devtools." + clean (q.value ("id", "note"), 40), title = clean (q.at ("title"), 80), text = clean (q.at ("text"), 400);
+  const int         type = std::clamp (q.value ("type", 3), 0, 4), ms = std::clamp (q.value ("ms", 8000), 500, 60000);
+
+  static std::vector <ULONGLONG> times;
+  const ULONGLONG now = GetTickCount64 ();
+  std::erase_if (times, [&](ULONGLONG t) { return now - t > 10000; });
+  if (times.size () >= 20) throw Error { "Too many notifications in a short time" };
+  times.push_back (now);
+
+  const int r = create (id.c_str (), type, title.c_str (), text.c_str (), (DWORD)ms);
+  if (r == 0) throw Error { "Special K refused the notification" };
+  return { { "shown", r == 1 }, { "silenced", r == -1 } };
+}
+
 static json op_hello (const json&)
 {
   auto role = (unsigned (__stdcall*)(void))GetProcAddress (g_sk, "SK_GetDLLRole");
@@ -528,7 +739,7 @@ static json op_hello (const json&)
            { "exe",    utf8 (module_path (nullptr)) }, { "sk_dll", utf8 (module_path (g_sk)) },
            { "config", utf8 (g_dir) },                 { "sk_role", role ? role () : 0 },
            { "hwnd",   hwnd ? (unsigned long long)(uintptr_t)hwnd () : 0 },
-           { "changes", describe_changes () } };
+           { "changes", describe_changes () }, { "memory_changes", describe_patches () } };
 }
 
 static json op_restore (const json& q)
@@ -537,16 +748,19 @@ static json op_restore (const json& q)
   const bool some = q.contains ("names");
   if (some) names = q.at ("names").get <std::vector <std::string>> ();
 
-  return { { "restored", undo_all (true, some ? &names : nullptr) } };
+  json r = { { "restored", undo_all (true, some ? &names : nullptr) } };
+  if (! some && ! g_patches.empty ()) r ["memory_restored"] = undo_patches ();
+  return r;
 }
 
 // Accepts the changes: they stay when the client goes
 static json op_keep (const json&)
 {
-  const json kept = describe_changes ();
+  const json kept = describe_changes (), memory = describe_patches ();
   g_changes.clear ();
+  g_patches.clear ();
   if (! save_journal ()) throw Error { "Could not update the undo journal" };
-  return { { "kept", kept } };
+  return { { "kept", kept }, { "memory_kept", memory } };
 }
 
 static json execute (const json& q)
@@ -561,6 +775,9 @@ static json execute (const json& q)
   if (op == "graphics") return op_graphics (q);
   if (op == "restore")  return op_restore  (q);
   if (op == "keep")     return op_keep     (q);
+  if (op == "poke")     return op_poke     (q);
+  if (op == "unpoke")   return op_unpoke   (q);
+  if (op == "notify")   return op_notify   (q);
 
   throw Error { "Unknown operation " + op };
 }
@@ -591,6 +808,9 @@ static void undo_on_disconnect (void)
 {
   const json report = undo_all (false, nullptr);
   if (! report.empty ()) audit ("undone on disconnect: " + dump (report));
+
+  const json memory = undo_patches ();
+  if (! memory.empty ()) audit ("memory undone on disconnect: " + dump (memory));
 }
 
 static void undo_guarded (void)

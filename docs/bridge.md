@@ -34,9 +34,13 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 | `frames` | `ms` | Frames drawn over a time |
 | `graphics` | | Device and swap chain |
 | `restore` | `names` (optional) | Undoes changes |
-| `keep` | | Forgets the old values |
+| `keep` | | Forgets the old values, also of memory |
+| `poke` | `writes`: `address`, `bytes` (both hex) | Writes to the game's memory, after checking that all of it can be read. Keeps the old bytes |
+| `unpoke` | | Puts all of it back |
+| `notify` | `id`, `type` (0 success, 1 warning, 2 error, 3 info), `title`, `text`, `ms` | Shows a notification, if this Special K can |
 
-The bridge does not check permission levels; sk-mcp does.
+The bridge does not check permission levels; sk-mcp does. Memory is put back when the client disconnects, unless something else has
+changed it since. It is not in the journal file, as it ends with the process.
 
 `graphics` uses SK's pointers to the device and swap chain, which the game can destroy at that moment. That is a small risk
 of a crash, and only `sk_snapshot` uses it.

@@ -107,6 +107,8 @@ Shader stage names are case-sensitive, states are not. `Toggle` reports status 1
 
 `mem <type> <hex offset> [value]`
 
+To find or test addresses, use the [memory tools](memory.md) instead: they read many values at a time, and undo what they write.
+
 - The offset is relative to the **game EXE's base**. For an absolute address, subtract the base
   (unsigned wrap-around works).
 - Types: `b` 8-bit, `s` 16-bit, `i` 32-bit, `l` 64-bit, `f` float, `d` double, `t` text.

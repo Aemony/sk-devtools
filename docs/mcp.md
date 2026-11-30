@@ -16,10 +16,14 @@ user's desktop.
 | `sk_frames` | Average frame rate over a time | observe |
 | `sk_log` | Lists SK's logs, or reads the end of one | observe |
 | `sk_set` | Changes a variable; journaled | settings (some: full) |
-| `sk_restore` | Puts changed settings back, also those an earlier session left | settings |
+| `sk_restore` | Puts changed settings and memory back, also settings an earlier session left | settings |
 | `sk_run` | Runs a console command; not undoable | full |
-| `sk_detach` | Disconnects, and puts changed settings back unless told to keep them | none |
+| `sk_read`, `sk_capture`, `sk_diff`, `sk_watch`, `sk_code`, `sk_signature` | Find addresses in the game's memory; see [memory.md](memory.md) | memory |
+| `sk_write` | Writes to the game's memory or code | full |
+| `sk_notify` | Shows the player a notification in the game; see [Notifications](#notifications) | observe |
+| `sk_detach` | Disconnects, and puts changed settings and memory back unless told to keep them | none |
 
+Each level includes the ones before it: observe, memory, settings, full.
 [console.md](console.md) lists the names. One game at a time, and one assistant per game.
 
 Full is also needed to set `Memory.WorkingSet`, `Input.Gamepad.PowerOff`, `Display.RefreshRate`, `Window.Monitor`,
@@ -34,6 +38,18 @@ It protects against mistakes, not against malice: a program that runs as the use
 
 `--allow level:game.exe` on the server's command line skips the window for one exe. Only the user decides that.
 
+## Notifications
+
+`sk_notify` shows text in the game, e.g. what to do next. `triggers` of `sk_watch` show text when a value changes, and `guide` of
+`sk_capture` leads the player through steps; both work while the assistant is not active.
+
+- They need a Special K that exports `SKX_CreateNotification`. Others are told apart by the result, which must then be said in
+  the chat instead.
+- They are shown where Special K's overlay is drawn, at the place the user chose for notifications. They are not shown if
+  the user silenced notifications.
+- The title always says that they come from the assistant. Text is plain, at most 400 bytes, and at most 20 in 10 seconds.
+- `shown` means that Special K took it, not that the player saw it.
+
 ## Anti-cheat
 
 Attaching is refused, without an override, while a known anti-cheat is running: a module in the game, or any process,
@@ -43,12 +59,13 @@ The list cannot be complete, and VAC is not detected. **Never use this on online
 
 ## Undo
 
-Every change made with `sk_set` is undone when the assistant disconnects, in whatever way. Exceptions:
+Every change made with `sk_set` or `sk_write` is undone when the assistant disconnects, in whatever way. Exceptions:
 
 - It was told to keep them (`sk_detach` with `keep_changes`).
 - Something else has changed the value since. It is then left alone; `sk_detach` and `sk_restore` report it.
 - **The game closes first.** SK then saves the changed value. The old one is in `sk-bridge.journal.json` in SK's config
   folder, the next `sk_attach` reports it, and `sk_restore` puts it back.
+- Memory changes end with the game, and are not saved.
 - Console commands (`sk_run`), and text that was empty before, cannot be undone.
 
 ## By hand
@@ -62,7 +79,8 @@ can only observe.
 
 ## Tested
 
-`mcp\test\test.py` (Python) with SK 26.11.26 (x64) and 26.11.4.1 (32-bit) as a local `dxgi.dll` in a small D3D11 app: the
+`mcp\test\memory.ps1` tests the memory tools; see [memory.md](memory.md). `mcp\test\test.py` (Python) tested the rest, in
+version 0.2.0, with SK 26.11.26 (x64) and 26.11.4.1 (32-bit) as a local `dxgi.dll` in a small D3D11 app: the
 protocol, the tools, the levels, the permission window (answered no), undo in all the ways above except a value that
 something else changed, a memory fault, and the game closing. By hand, x64 only: loading as a plug-in, and anti-cheat by
 process name and by file (with stand-ins).
