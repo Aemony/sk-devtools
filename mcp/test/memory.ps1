@@ -58,6 +58,9 @@ Push-Location $Work
 if ($LASTEXITCODE) { throw 'The test app does not build' }
 Pop-Location
 Copy-Item -LiteralPath $Dll (Join-Path $Work 'dxgi.dll')
+$pdb = [IO.Path]::ChangeExtension($Dll, '.pdb')
+$hasPdb = Test-Path -LiteralPath $pdb
+if ($hasPdb) { Copy-Item -LiteralPath $pdb $Work }
 
 Start-Process (Join-Path $Work $exe) -WorkingDirectory $Work
 Start-Sleep -Seconds 10
@@ -104,6 +107,8 @@ $r = Invoke-Tool sk_read @{ items = @($state) };                          Check 
 $r = Invoke-Tool sk_capture @{ label = 'x' };                             Check 'observe cannot capture' $r.failed $r
 $r = Invoke-Tool sk_code @{ action = 'refs'; at = $state };               Check 'observe cannot read code' $r.failed $r
 $r = Invoke-Tool sk_signature @{ at = $state };                           Check 'observe cannot make signatures' $r.failed $r
+$r = Invoke-Tool sk_stacks;                                               Check 'observe cannot read stacks' $r.failed $r
+$r = Invoke-Tool sk_input;                                                Check 'observe cannot read input' $r.failed $r
 $r = Invoke-Tool sk_notify @{ text = 'Hello'; seconds = 10 }
 if ($canNotify) { Check 'observe can notify' ($r.result -eq 'shown') $r }
 else            { Check 'says that this Special K cannot notify' ($r.failed -and $r.error -match 'does not export') $r }
@@ -227,6 +232,89 @@ $seen = @($r.events | ForEach-Object { $_.changed."${state}:u32" } | Where-Objec
 Check 'watch saw each change' ($seen -eq '1,2,3,4') $r
 Check 'watch counts' ($r.items[0].changes -eq 3 -and $r.items[1].changes -eq 0) $r.items
 $r = Invoke-Tool sk_watch @{ action = 'read' };                           Check 'nothing watched any more' $r.failed $r
+
+# Marks and summaries
+Set-State 1
+$r = Invoke-Tool sk_watch @{ items = @("${state}:u32", "exe+$($rva.real):f32"); seconds = 60; interval_ms = 5; keys = @{ 'F23' = 'pressed' } }; Check 'watch with keys' (-not $r.failed) $r
+Set-State 10; Set-State 20
+$r = Invoke-Tool sk_watch @{ action = 'mark'; label = 'second, "part"' };  Check 'mark' ($r.marked -eq 'second, "part"' -and $r.t -gt .5) $r
+Set-State 30; Start-Sleep -Milliseconds 600
+Send-Key 0x86
+Set-State 40
+$r = Invoke-Tool sk_watch @{ action = 'mark' };                            Check 'a mark needs a label' $r.failed $r
+$r = Invoke-Tool sk_watch @{ action = 'read'; summary = $true }
+Check 'summary by marks' (($r.parts.part -join '|') -eq 'start|second, "part"|pressed' -and $null -eq $r.events) $r
+$p0, $p1, $p2 = $r.parts | ForEach-Object { $_.items[0] }
+Check 'least, most, changes' ($p0.least -eq 1 -and $p0.most -eq 20 -and $p0.changes -eq 2 -and $p0.first -eq 1 -and $p0.last -eq 20) $p0
+Check 'a part starts with the value before it' ($p1.first -eq 20 -and $p1.last -eq 30 -and $p1.changes -eq 1) $p1
+Check 'average is by time' ($p1.average -gt 25 -and $p1.average -lt 30) $p1
+Check 'seconds at each value' ($p1.seconds_at.'30' -gt .7 -and $p2.seconds_at.'40' -gt .1) $r
+Check 'fastest change' ($p1.fastest_per_second -ge 95 -and $p1.fastest_per_second -le 105) $p1
+Check 'constant value' ($r.parts[1].items[1].changes -eq 0 -and $r.parts[1].items[1].average -eq 1.5 -and $null -eq $r.parts[1].items[1].fastest_per_second) $r.parts[1].items[1]
+$r = Invoke-Tool sk_watch @{ action = 'save' };                            Check 'save' (-not $r.failed -and (Test-Path -LiteralPath $r.file)) $r
+$csv = @(Import-Csv -LiteralPath $r.file -Encoding UTF8)
+Check 'csv' ($csv.Count -eq $r.rows -and ($csv.mark -contains 'second, "part"') -and $csv[-1]."${state}:u32" -eq '40') $csv
+Remove-Item -LiteralPath $r.file
+$r = Invoke-Tool sk_watch @{ action = 'stop'; summary = $true };           Check 'stop with a summary' ($r.parts.Count -eq 3 -and -not $r.running) $r
+$r = Invoke-Tool sk_watch @{ items = @($state); keys = @{ 'A' = 'x' } };   Check 'watch refuses ordinary keys' $r.failed $r
+
+# Stacks
+$r = Invoke-Tool sk_stacks
+Check 'stacks' (-not $r.failed -and $r.total_threads -gt 3 -and $r.stacks.Count -gt 1) $r
+$main = @($r.stacks | Where-Object { $_.threads | Where-Object { $_.window } })
+Check 'thread of the window' ($main.Count -eq 1 -and ($main[0].frames -join ' ') -match '\bexe\+') $main
+Check 'stack goes down to the start' (($main[0].frames -join ' ') -match 'BaseThreadInitThunk|RtlUserThreadStart') $main
+if ($hasPdb) { $r2 = Invoke-Tool sk_stacks @{ filter = 'dxgi.dll!'; depth = 40 }; Check 'names and lines of Special K' (($r2.stacks.frames -join ' ') -match 'dxgi\.dll!\S+.*\(\w+\.cpp:\d+\)') $r2; Check 'found the PDB' ($null -eq $r2.symbols) $r2 }
+else         { Check 'says that there is no PDB' ($r.symbols -match 'PDB') $r }
+[void][SkTest]::PostMessageW($hwnd, 0x8003, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 500
+$r = Invoke-Tool sk_stacks @{ samples = 100; interval_ms = 10; threads = @('test busy') }
+Check 'sampled a busy thread' ($r.threads.Count -eq 1 -and $r.threads[0].name -eq 'test busy' -and $r.threads[0].cpu_percent -gt 60 -and $r.threads[0].samples -ge 90) $r
+Check 'functions' ($r.functions.Count -gt 1 -and $r.functions[0].total -gt 80) $r.functions
+# Two threads with different stacks: what is listed per thread must add up, and the window's thread presents
+$r = Invoke-Tool sk_stacks @{ samples = 40; interval_ms = 20; threads = @('test busy', "$($main[0].threads[0].thread)"); limit = 50 }
+$consistent = $r.threads.Count -eq 2
+foreach ($t in $r.threads) {
+  $sum = ($t.stacks | Measure-Object percent -Sum).Sum
+  if ([Math]::Abs($sum - 100) -gt $t.stacks.Count * .5 + 1) { $consistent = $false } # Each is rounded
+  if ($t.window -and -not ($t.stacks | Where-Object { ($_.frames -join ' ') -match 'Present' })) { $consistent = $false }
+}
+Check 'stacks agree with their samples' $consistent $r
+$r = Invoke-Tool sk_stacks @{ samples = 50; interval_ms = 10 };            Check 'busy threads are chosen' (@($r.threads | Where-Object { $_.name -eq 'test busy' }).Count -eq 1 -and @($r.threads | Where-Object { $_.window }).Count -eq 1) $r
+$r = Invoke-Tool sk_stacks @{ samples = 2000; interval_ms = 1000 };        Check 'not for hours' $r.failed $r
+$r = Invoke-Tool sk_stacks @{ threads = @('no such thread') };             Check 'unknown thread' $r.failed $r
+$r = Invoke-Tool sk_frames @{ ms = 1000 };                                 Check 'game goes on' ($r.frames -gt 5) $r
+[void][SkTest]::PostMessageW($hwnd, 0x8004, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 1200
+$r = Invoke-Tool sk_stacks @{ filter = 'test lock' }
+$locks = @($r.stacks.threads | Where-Object { $_.name -match 'test lock' })
+if ($x64) {
+  Check 'deadlock found' ($locks.Count -eq 2 -and -not @($locks | Where-Object { -not $_.deadlock })) $r
+  Check 'and who waits for whom' (($locks[0].waits_for | ForEach-Object { $_.name }) -match 'test lock') $locks
+}
+else { Check 'waits in a lock' ($locks.Count -eq 2 -and ($r.stacks.frames -join ' ') -match 'RtlEnterCriticalSection') $r; Check 'says what is not known' ($r.warning -match 'deadlock') $r }
+[void][SkTest]::PostMessageW($hwnd, 0x8002, [IntPtr]4000, [IntPtr]::Zero); Start-Sleep -Milliseconds 500
+$r = Invoke-Tool sk_stacks
+$main = @($r.stacks | Where-Object { $_.threads | Where-Object { $_.window } })
+Check 'hung window thread' (($main[0].frames -join ' ') -match 'Sleep|Delay' -and ($main[0].frames -join ' ') -match 'exe\+') $main
+Start-Sleep -Seconds 5
+
+# Input
+$r = Invoke-Tool sk_input @{ items = @("${state}:u32", "exe+$($rva.counter):u32"); seconds = .5 }
+Check 'input' (-not $r.failed -and $r.samples -gt 10 -and $null -ne $r.keys_and_mouse -and $null -ne $r.special_k) $r
+Check 'values of the game' ($r.game[0].value -eq 40 -and $r.game[0].changes -eq 0 -and $r.game[1].changes -gt 2) $r.game
+Check 'window' ($null -ne $r.window -and $null -ne $r.cursor_in_client_area) $r
+[void][SkTest]::PostMessageW($hwnd, 0x8006, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 600
+$r = Invoke-Tool sk_input @{ seconds = .3 };                               Check 'says that a menu is open' (($r.notes -join ' ') -match 'menu') $r
+[void][SkTest]::PostMessageW($hwnd, 0x1F, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 600
+$r = Invoke-Tool sk_input @{ seconds = .3 };                               Check 'menu closed' (($r.notes -join ' ') -notmatch 'in a menu') $r
+
+# Frame times
+$r = Invoke-Tool sk_frames @{ ms = 2000; times = $true }
+Check 'frame times' ($r.frames -gt 10 -and $r.seconds -ge 1.95 -and $r.seconds -lt 2.3 -and $r.ms.median -gt 0 -and $r.ms.most -ge $r.ms.p99 -and $r.ms.p99 -ge $r.ms.median -and $r.slowest.Count -ge 5 -and ($r.note -or $r.seen_together * 20 -le $r.frames)) $r
+$r2 = Invoke-Tool sk_frames @{ ms = 1000 }
+Check 'as many frames as counted' ([Math]::Abs($r.fps / $r2.fps - 1) -lt .25) @($r, $r2)
+Write-Output "      $($r | ConvertTo-Json -Compress -Depth 4)"
+[void][SkTest]::PostMessageW($hwnd, 0x8005, [IntPtr]::Zero, [IntPtr]::Zero)
+$r = Invoke-Tool sk_frames @{ ms = 2000; times = $true };                  Check 'slow frame found' ($r.ms.most -gt 280 -and $r.ms.most -lt 450 -and $r.slowest[0].at_ms -gt 300 -and $r.slowest[0].at_ms -lt 1000) $r
 
 # Code
 $r = Invoke-Tool sk_code @{ action = 'refs'; at = $state }

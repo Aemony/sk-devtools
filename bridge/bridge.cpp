@@ -593,10 +593,76 @@ static json op_frames (const json& q)
   auto frames = (unsigned long long (__stdcall*)(void))GetProcAddress (g_sk, "SK_GetFramesDrawn");
   if (! frames) throw Error { "This Special K does not export SK_GetFramesDrawn" };
 
-  const int ms = std::clamp (q.value ("ms", 1000), 100, 10000);
+  const int  ms    = std::clamp (q.value ("ms", 1000), 100, 10000);
+  const bool times = q.value ("times", false);
 
   LARGE_INTEGER a, b, f;
   QueryPerformanceFrequency (&f);
+  if (times)
+  {
+    // Looks at the counter often, rather than hooking anything: good to about the time between two looks
+    HANDLE timer = CreateWaitableTimerExW (nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    std::vector <std::pair <double, double>> list; // When, and how long
+    std::vector <double> gaps;
+    unsigned long long   seen = frames ();
+    int                  missed = 0;
+    LARGE_INTEGER        start, last, look, now;
+    QueryPerformanceCounter (&start);
+    last = look = start;
+    bool begun = false;
+    auto in_ms = [&](const LARGE_INTEGER& x, const LARGE_INTEGER& y) { return (double)(y.QuadPart - x.QuadPart) * 1000 / (double)f.QuadPart; };
+
+    for (;;)
+    {
+      if (timer)
+      {
+        LARGE_INTEGER due;
+        due.QuadPart = -2500;
+        if (SetWaitableTimer (timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject (timer, 5);
+      }
+      else SwitchToThread ();
+
+      const unsigned long long n = frames ();
+      QueryPerformanceCounter (&now);
+      gaps.push_back (in_ms (look, now));
+      look = now;
+      if (n != seen)
+      {
+        if (begun && list.size () < 20000)
+        {
+          list.push_back ({ in_ms (start, last), in_ms (last, now) });
+          if (n - seen > 1) missed += (int)(n - seen - 1);
+        }
+        begun = true;
+        seen  = n;
+        last  = now;
+      }
+      if (in_ms (start, now) >= ms) break;
+    }
+    if (timer) CloseHandle (timer);
+
+    auto slow = list;
+    std::sort (slow.begin (), slow.end (), [](auto& x, auto& y) { return x.second > y.second; });
+    std::sort (gaps.begin (), gaps.end ());
+
+    auto short_of = [](double v) { return (double)(long long)(v * 100 + .5) / 100; };
+    json worst = json::array (), p = json::object ();
+    for (size_t i = 0; i < slow.size () && i < 10; ++i) worst.push_back ({ { "at_ms", short_of (slow [i].first) }, { "ms", short_of (slow [i].second) } });
+    if (! slow.empty ())
+    {
+      auto at = [&](double share) { return short_of (slow [std::min (slow.size () - 1, (size_t)(share * (double)slow.size ()))].second); };
+      double sum = 0;
+      for (auto& x : slow) sum += x.second;
+      p = { { "average", short_of (sum / (double)slow.size ()) }, { "least", short_of (slow.back ().second) }, { "median", at (.5) },
+            { "p95", at (.05) }, { "p99", at (.01) }, { "most", short_of (slow.front ().second) } };
+    }
+    const double s = in_ms (start, now) / 1000;
+    json r = { { "frames", list.size () }, { "seconds", s }, { "fps", slow.empty () ? 0 : (double)(list.size () + missed) / s }, { "ms", p }, { "slowest", worst },
+             { "seen_together", missed }, { "accuracy_ms", gaps.empty () ? 0 : short_of (gaps [gaps.size () * 99 / 100]) } };
+    if (missed > (int)list.size () / 20) r ["note"] = "Many frames came too fast to tell them apart: their times are not real. Only long ones are";
+    return r;
+  }
+
   QueryPerformanceCounter   (&a);
   const unsigned long long first = frames ();
   do // Special K hooks Sleep, and can return from it early

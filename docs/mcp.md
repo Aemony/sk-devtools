@@ -13,12 +13,13 @@ user's desktop.
 | `sk_attach` | Connects to a game, or asks for a higher level | asks the user |
 | `sk_snapshot` | Process, SK, window, display and HDR, device, swap chain, frame rate, overlays, changes | observe |
 | `sk_get` | Console names: type, exact value or help. Never runs anything | observe |
-| `sk_frames` | Average frame rate over a time | observe |
+| `sk_frames` | Frame rate over a time, and how evenly frames came | observe |
 | `sk_log` | Lists SK's logs, or reads the end of one | observe |
 | `sk_set` | Changes a variable; journaled | settings (some: full) |
 | `sk_restore` | Puts changed settings and memory back, also settings an earlier session left | settings |
 | `sk_run` | Runs a console command; not undoable | full |
 | `sk_read`, `sk_capture`, `sk_diff`, `sk_watch`, `sk_code`, `sk_signature` | Find addresses in the game's memory; see [memory.md](memory.md) | memory |
+| `sk_stacks`, `sk_input` | Show what the game's threads do, and what input there is; see [diagnose.md](diagnose.md) | memory |
 | `sk_write` | Writes to the game's memory or code | full |
 | `sk_notify` | Shows the player a notification in the game; see [Notifications](#notifications) | observe |
 | `sk_detach` | Disconnects, and puts changed settings and memory back unless told to keep them | none |
@@ -85,8 +86,10 @@ protocol, the tools, the levels, the permission window (answered no), undo in al
 something else changed, a memory fault, and the game closing. By hand, x64 only: loading as a plug-in, and anti-cheat by
 process name and by file (with stand-ins).
 
-Not tested: real games, global injection, other render APIs, HDR, games running as administrator, hung games, real
-anti-cheat, answering yes in the permission window, and using the server in Claude Code (beyond that it connects).
+In use with one real game (NieR: Automata, 64-bit, global injection, in Claude Code): attaching, snapshots, logs, all memory tools,
+notifications, and undoing writes.
+
+Not tested: other real games, other render APIs, games running as administrator, and real anti-cheat.
 
 SK can restart the game's process on its first run, so a process id seen just after the start may be gone. That may be what
 an earlier 32-bit test saw as an early exit with code 0.

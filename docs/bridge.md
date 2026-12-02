@@ -31,7 +31,7 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 | `get` | `names` | Types and exact values |
 | `set` | `name`, `value` | Changes a variable. Refuses text that SK would turn into 0, and text values over 31 characters |
 | `run` | `line` | Runs a command; refuses variables |
-| `frames` | `ms` | Frames drawn over a time |
+| `frames` | `ms`, `times` | Frames drawn over a time; with `times` also how long they took |
 | `graphics` | | Device and swap chain |
 | `restore` | `names` (optional) | Undoes changes |
 | `keep` | | Forgets the old values, also of memory |

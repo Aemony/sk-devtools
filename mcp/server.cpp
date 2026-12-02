@@ -15,10 +15,13 @@
 #include <psapi.h>
 #include <dxgi1_6.h>
 #include <dbgeng.h>
+#include <dbghelp.h>
+#include <wct.h>
 #include <timeapi.h>
 #include <fcntl.h>
 #include <io.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
@@ -30,6 +33,7 @@
 #include <vector>
 
 #pragma comment(lib, "advapi32")
+#pragma comment(lib, "dbghelp")
 #pragma comment(lib, "dxgi")
 #pragma comment(lib, "psapi")
 #pragma comment(lib, "user32")
@@ -40,7 +44,7 @@ using json = nlohmann::json;
 using std::string;
 using std::wstring;
 
-static const char* VERSION  = "0.3.0"; // Same as .claude-plugin/plugin.json
+static const char* VERSION  = "0.4.0"; // Same as .claude-plugin/plugin.json
 static const int   PROTOCOL = 2;       // Must match bridge/bridge.cpp
 
 struct Error { string text; };
@@ -993,7 +997,9 @@ static json tool_snapshot (const json& a)
 static json tool_frames (const json& a)
 {
   require (OBSERVE, "Reading");
-  return ask_bridge ({ { "op", "frames" }, { "ms", std::clamp (a.value ("ms", 1000), 100, 10000) } });
+  json r = ask_bridge ({ { "op", "frames" }, { "ms", std::clamp (a.value ("ms", 1000), 100, 10000) }, { "times", a.value ("times", false) } });
+  if (a.value ("times", false) && ! r.contains ("ms")) r ["note"] = "The game has an older bridge, without times; restart the game";
+  return r;
 }
 
 static json tool_log (const json& a)
@@ -1066,6 +1072,7 @@ static json tool_log (const json& a)
 }
 
 #include "memory.inl"
+#include "diagnose.inl"
 
 struct Tool
 {
@@ -1112,7 +1119,8 @@ static const std::vector <Tool>& tools (void)
     { "sk_restore", "Puts changed settings and memory back, including settings left by an earlier session. Skips any that something else has changed since.",
       { { "names", d (names, "Only these settings, and no memory. Default: all") } }, { }, false, tool_restore },
 
-    { "sk_frames", "Average frame rate over a time.", { { "ms", d (I, "100 to 10000, default 1000") } }, { }, true, tool_frames },
+    { "sk_frames", "Frame rate over a time, and with times how evenly frames came: percentiles and the slowest ones.",
+      { { "ms", d (I, "100 to 10000, default 1000") }, { "times", d (B, "Also time every frame; takes a little CPU time in the game") } }, { }, true, tool_frames },
 
     { "sk_log", "Reads the end of one of Special K's logs for the attached game, or lists them.",
       { { "file", d (S, "File name; leave out to list") }, { "filter", d (S, "Only lines containing this text") },
@@ -1164,8 +1172,13 @@ static const std::vector <Tool>& tools (void)
         { "referenced", d (B, "Only those that code refers to directly") },
         { "limit",      d (I, "Default 40") } }, { "groups" }, true, tool_diff },
 
-    { "sk_watch", "Records in the background when values in the game's memory change. Needs level memory.",
-      { { "action",      d ({ { "type", "string" }, { "enum", { "start", "read", "stop" } } }, "Default start, which ends an earlier one") },
+    { "sk_watch", "Records in the background when values in the game's memory change. Marks tell parts of it apart, e.g. capped and uncapped: "
+                  "mark, or keys for the user to press. Prefer summary to reading all events. Needs level memory.",
+      { { "action",      d ({ { "type", "string" }, { "enum", { "start", "read", "stop", "mark", "save" } } },
+                            "Default start, which ends an earlier one. save: writes a CSV file, and returns its path") },
+        { "summary",     d (B, "read, stop: instead of events, per mark: least, most and average (by time), changes, seconds at each value, fastest change per second") },
+        { "label",       d (S, "mark: what starts now") },
+        { "keys",        d ({ { "type", "object" } }, "start: keys that mark, as in sk_capture, and their labels") },
         { "items",       d (names, "start: up to 64, as in sk_read") },
         { "seconds",     d (I, "start: default 60, at most 1800") },
         { "interval_ms", d (I, "start: default 10") },
@@ -1175,6 +1188,21 @@ static const std::vector <Tool>& tools (void)
                             { "text",   d (S, "Notification to show then") },
                             { "type",   d (S, "As in sk_notify") } } }, { "required", { "item", "equals", "text" } } } } }, "start: up to 16") },        { "from",        d (I, "read: first event") },
         { "limit",       d (I, "read: default 200") } }, { }, true, tool_watch },
+
+    { "sk_stacks", "What the game's threads are doing: stacks, with names of Special K's functions if its PDB is next to it, and who waits for whom. "
+                   "Once (hangs, deadlocks), or sampled over a time (stutter, high CPU use). Also works while the game is hung. Pauses each "
+                   "thread for a moment. Needs level memory.",
+      { { "samples",     d (I, "Default 1. With more: up to 2000, and at most 20 seconds in all") },
+        { "interval_ms", d (I, "Between samples. Default 10") },
+        { "threads",     d (names, "Ids, or parts of names. Default: all, or when sampling the busy ones and the one of the window") },
+        { "filter",      d (S, "Only stacks or threads with this text") },
+        { "depth",       d (I, "Frames, default 24") },
+        { "limit",       d (I, "Stacks, default 30; when sampling per thread, default 5") } }, { }, true, tool_stacks },
+
+    { "sk_input", "Which keys, mouse buttons and gamepad buttons are down according to Windows and XInput, and where input goes, next to values "
+                  "of the game: for stuck or missing input. Also works while the game is hung. Keys are only looked at while the game is in front. Needs level memory.",
+      { { "seconds", d ({ { "type", "number" } }, "0.1 to 30, default 1") },
+        { "items",   d (names, "The game's own input state, as in sk_read, up to 64") } }, { }, true, tool_input },
 
     { "sk_code", "Looks at code in the game's memory. find: a byte pattern. refs: instructions that refer to an address, and what they do "
                  "with it. disassemble: instructions at an address. Needs level memory.",

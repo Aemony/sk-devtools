@@ -43,6 +43,13 @@ Types: `u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 ptr`. An item is `address:type:cou
    with a constant, or a function that only returns it. Counters and array sizes that were filled once look like flags.
 6. `sk_watch` it while the user plays, for longer than the captures, and through states that were not captured.
 
+## Comparing over time
+
+`sk_watch` with `keys` lets the user mark what starts, e.g. `{ "F9": "uncapped", "F10": "capped" }`; `mark` does it from here. Then `read` with
+`summary`: per mark, the least, most and average (by time), changes, seconds at each value, and the fastest change per second, over
+a tenth of a second. That answers most questions, e.g. whether something moves as fast in both, without reading thousands of events.
+`save` writes all of it to a CSV file in the temporary folder, with a column per value, and returns its path.
+
 Only a module's writable sections are captured (default: the exe's). What is on the heap has to be reached through
 a pointer in there.
 

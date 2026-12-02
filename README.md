@@ -7,6 +7,7 @@ Tools, reference docs and assistant skills for troubleshooting and developing
 |---|---|---|
 | `sk-mcp` | MCP server: lets an AI assistant inspect and adjust Special K in a running game, with permission and undo | [docs/mcp.md](docs/mcp.md) |
 | | Finds and tests addresses in the game's memory | [docs/memory.md](docs/memory.md) |
+| | Shows what a game is doing: stacks, input, frame times | [docs/diagnose.md](docs/diagnose.md) |
 | `sk-bridge` | The DLL in the game that sk-mcp talks to | [docs/bridge.md](docs/bridge.md) |
 | `sk-attach` | Loads the bridge or a probe into a game that is already running | [docs/attach.md](docs/attach.md) |
 | `sk-sym` | Looks up functions and globals in Special K's PDB | [docs/probes.md](docs/probes.md) |
@@ -61,6 +62,7 @@ claude --plugin-dir C:\path\to\sk-devtools
 |---|---|
 | [sk-console](skills/sk-console/SKILL.md) | Inspecting or changing Special K's state in a running game |
 | [sk-memory](skills/sk-memory/SKILL.md) | Finding and testing addresses in the game's memory |
+| [sk-diagnose](skills/sk-diagnose/SKILL.md) | Hangs, stutters, and stuck or missing input |
 | [sk-probe](skills/sk-probe/SKILL.md) | Extracting or changing what one Special K function does |
 
 [CLAUDE.md](CLAUDE.md) has the rules shared by all of them.

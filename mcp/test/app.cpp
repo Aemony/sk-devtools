@@ -1,4 +1,4 @@
-// A small D3D11 "game" for test.py and memory.ps1. Runs until closed, or for five minutes.
+// A small D3D11 "game" for test.py and memory.ps1. Runs until closed, or for ten minutes.
 #include <windows.h>
 #include <d3d11.h>
 #include <stdio.h>
@@ -51,9 +51,47 @@ static void write_addresses (const wchar_t* file)
   fclose (f);
 }
 
+// For the stacks: a thread that works, and two that wait for each other forever
+static CRITICAL_SECTION g_locks [2];
+
+static DWORD WINAPI busy (void*)
+{
+  SetThreadDescription (GetCurrentThread (), L"test busy");
+  for (const ULONGLONG end = GetTickCount64 () + 6000; GetTickCount64 () < end;) g_counter += never_called (3) & 1;
+  return 0;
+}
+
+static DWORD WINAPI deadlock (void* p)
+{
+  const int n = (int)(INT_PTR)p;
+  SetThreadDescription (GetCurrentThread (), n ? L"test lock 1" : L"test lock 0");
+  EnterCriticalSection (&g_locks [n]);
+  Sleep (300);
+  EnterCriticalSection (&g_locks [! n]);
+  return 0;
+}
+
 static LRESULT CALLBACK proc (HWND h, UINT m, WPARAM w, LPARAM l)
 {
   if (m == WM_APP + 1) { g_state = (int)w; return 0; }
+  if (m == WM_APP + 2) { Sleep ((DWORD)w); return 0; } // Hung
+  if (m == WM_APP + 5) { SetTimer (h, 1, 600, nullptr); return 0; }           // One slow frame, a little later
+  if (m == WM_TIMER)   { KillTimer (h, 1); Sleep (300); return 0; }
+  if (m == WM_APP + 6) // A menu, until it is cancelled
+  {
+    HMENU menu = CreatePopupMenu ();
+    AppendMenuW (menu, MF_STRING, 1, L"test");
+    TrackPopupMenu (menu, 0, 200, 200, 0, h, nullptr);
+    DestroyMenu (menu);
+    return 0;
+  }
+  if (m == WM_APP + 3) { CreateThread (nullptr, 0, busy, nullptr, 0, nullptr); return 0; }
+  if (m == WM_APP + 4)
+  {
+    for (auto& x : g_locks) InitializeCriticalSection (&x);
+    for (int n = 0; n < 2; ++n) CreateThread (nullptr, 0, deadlock, (void *)(INT_PTR)n, 0, nullptr);
+    return 0;
+  }
   if (m == WM_DESTROY) PostQuitMessage (0);
   return DefWindowProcW (h, m, w, l);
 }
@@ -91,7 +129,7 @@ int WINAPI wWinMain (HINSTANCE instance, HINSTANCE, LPWSTR line, int)
                                              &d, &chain, &device, nullptr, &context)) || ! chain)
     return 2;
 
-  for (const ULONGLONG end = GetTickCount64 () + 300000; GetTickCount64 () < end;)
+  for (const ULONGLONG end = GetTickCount64 () + 600000; GetTickCount64 () < end;)
   {
     MSG m;
     while (PeekMessageW (&m, nullptr, 0, 0, PM_REMOVE))

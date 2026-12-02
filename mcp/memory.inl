@@ -998,6 +998,8 @@ struct Watch
   Reader             r;
   std::vector <Item> items;
   std::vector <Trigger> triggers;
+  std::vector <Armed>   keys;
+  double             t        = 0;
   u64                fired    = 0;
   string             notified;
   int                interval = 10, seconds = 60;
@@ -1013,6 +1015,8 @@ struct Watch
 
 static Watch* g_watch;
 
+static double ms_of (double t) { return (double)(long long)(t * 1000 + .5) / 1000; }
+
 static DWORD WINAPI watch_thread (void* p)
 {
   Watch& w = *(Watch *)p;
@@ -1027,8 +1031,21 @@ static DWORD WINAPI watch_thread (void* p)
     t = (double)(now.QuadPart - start.QuadPart) / (double)f.QuadPart;
 
     AcquireSRWLockExclusive (&w.lock);
+    w.t = t;
     json changed = json::object ();
     std::vector <std::pair <string, int>> say;
+
+    for (auto& k : w.keys)
+    {
+      auto held = [](int vk) { return (GetAsyncKeyState (vk) & 0x8000) != 0; };
+      const bool now_down = held (k.vk) && held (VK_CONTROL) == k.ctrl && held (VK_SHIFT) == k.shift && held (VK_MENU) == k.alt;
+      if (now_down && ! k.down)
+      {
+        if (w.events.size () < 20000) w.events.push_back ({ { "t", ms_of (t) }, { "mark", k.label } });
+        say.push_back ({ "Marked \"" + k.label + "\"", N_SUCCESS });
+      }
+      k.down = now_down;
+    }
     for (size_t i = 0; i < w.items.size (); ++i)
     {
       json v;
@@ -1061,7 +1078,7 @@ static DWORD WINAPI watch_thread (void* p)
     ++w.samples;
     if (! changed.empty ())
     {
-      if (w.events.size () < 20000) w.events.push_back ({ { "t", (double)(long long)(t * 1000) / 1000 }, { "changed", changed } });
+      if (w.events.size () < 20000) w.events.push_back ({ { "t", ms_of (t) }, { "changed", changed } });
       else                          w.full = true;
     }
     ReleaseSRWLockExclusive (&w.lock);
@@ -1092,6 +1109,126 @@ static void end_watch (void)
   if (g_watch->r.process) CloseHandle (g_watch->r.process);
   delete g_watch;
   g_watch = nullptr;
+}
+
+// What happened between marks; needs the lock
+static json watch_summary (const Watch& w)
+{
+  struct Part { string label; double from, to; };
+  std::vector <Part> parts { { "start", 0, w.t } };
+  for (auto& e : w.events)
+    if (e.contains ("mark")) { parts.back ().to = e ["t"]; parts.push_back ({ e ["mark"], e ["t"], w.t }); }
+
+  // Each item's values, and when they began
+  std::vector <std::vector <std::pair <double, json>>> all (w.items.size ());
+  for (auto& e : w.events)
+    if (e.contains ("changed"))
+      for (size_t i = 0; i < w.items.size (); ++i)
+        if (e ["changed"].contains (w.items [i].text)) all [i].push_back ({ e ["t"], e ["changed"] [w.items [i].text] });
+
+  json out = json::array ();
+  for (auto& p : parts)
+  {
+    if (out.size () >= 100) break;
+    if (p.to - p.from < .001 && parts.size () > 1) continue; // A mark right at the start
+    json items = json::array ();
+    for (size_t i = 0; i < w.items.size (); ++i)
+    {
+      const auto& v = all [i];
+      std::vector <std::pair <double, json>> in; // With the value that it began with
+      json   first;
+      int    changes = 0;
+      for (auto& x : v)
+      {
+        if (x.first <= p.from) first = x.second;
+        else if (x.first < p.to) { if (! first.is_null () || ! in.empty ()) ++changes; in.push_back (x); }
+      }
+      if (! first.is_null ()) in.insert (in.begin (), { p.from, first });
+
+      json j = { { "item", w.items [i].text }, { "changes", changes } };
+      if (in.empty ()) { items.push_back (j); continue; }
+
+      std::map <string, double> at; // Seconds at each value
+      double sum = 0, time = 0, least = 0, most = 0, rate = 0;
+      bool   number = false;
+      for (size_t k = 0; k < in.size (); ++k)
+      {
+        const double d = (k + 1 < in.size () ? in [k + 1].first : p.to) - in [k].first;
+        if (at.size () <= 8) at [in [k].second.dump ()] += d;
+        if (! in [k].second.is_number ()) continue;
+
+        const double x = in [k].second;
+        least  = number ? std::min (least, x) : x;
+        most   = number ? std::max (most,  x) : x;
+        number = true;
+        sum += x * d; time += d;
+
+        // Over a tenth of a second, or it would only tell how often the game updates it
+        const double before = in [k].first - .1;
+        size_t b = k;
+        while (b > 0 && in [b].first > before) --b;
+        if (in [b].second.is_number ()) rate = std::max (rate, fabs (x - in [b].second.get <double> ()) / .1);
+      }
+      j ["first"] = in.front ().second;
+      j ["last"]  = in.back  ().second;
+      if (number && time > 0)
+      {
+        j ["least"] = least; j ["most"] = most; j ["average"] = sum / time;
+        if (rate > 0) j ["fastest_per_second"] = rate;
+      }
+      if (at.size () <= 8)
+      {
+        json s = json::object ();
+        for (auto& x : at) s [x.first] = ms_of (x.second);
+        j ["seconds_at"] = s;
+      }
+      items.push_back (j);
+    }
+    out.push_back ({ { "part", p.label }, { "from", p.from }, { "to", ms_of (p.to) }, { "items", items } });
+  }
+  return out;
+}
+
+// Needs the lock
+static wstring save_watch (const Watch& w)
+{
+  wchar_t temp [MAX_PATH + 1] = { };
+  GetTempPathW (MAX_PATH, temp);
+  wstring dir = wstring (temp) + L"sk-devtools";
+  CreateDirectoryW (dir.c_str (), nullptr);
+
+  SYSTEMTIME s;
+  GetLocalTime (&s);
+  wchar_t name [64];
+  swprintf_s (name, L"\\watch-%04u%02u%02u-%02u%02u%02u-%03u.csv", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond, s.wMilliseconds);
+
+  const wstring file = dir + name;
+  FILE* f = _wfopen (file.c_str (), L"wb");
+  if (! f) throw Error { "Could not write " + utf8 (file) };
+
+  auto quoted = [](string t) { string q = "\""; for (char c : t) { if (c == '"') q += '"'; q += c; } return q + "\""; };
+
+  string line = "t,mark";
+  for (auto& i : w.items) line += "," + quoted (i.text);
+  fputs ((line + "\n").c_str (), f);
+
+  std::vector <string> now (w.items.size ());
+  for (auto& e : w.events)
+  {
+    line = e ["t"].dump () + "," + (e.contains ("mark") ? quoted (e ["mark"]) : "");
+    for (size_t i = 0; i < w.items.size (); ++i)
+    {
+      if (e.contains ("changed") && e ["changed"].contains (w.items [i].text))
+      {
+        const json& v = e ["changed"] [w.items [i].text];
+        now [i] = v.is_string () ? quoted (v) : v.dump ();
+      }
+      line += "," + now [i];
+    }
+    fputs ((line + "\n").c_str (), f);
+  }
+  if (fclose (f)) throw Error { "Could not write " + utf8 (file) };
+  return file;
 }
 
 static json tool_watch (const json& a)
@@ -1125,9 +1262,23 @@ static json tool_watch (const json& a)
       }
     }
 
+    std::vector <Armed> keys;
+    if (a.contains ("keys"))
+    {
+      if (! a ["keys"].is_object () || a ["keys"].size () > 16) throw Error { "keys must have at most 16 entries" };
+      for (auto& x : a ["keys"].items ())
+      {
+        Armed k = parse_key (x.key ());
+        k.label = x.value ().get <string> ();
+        if (k.label.empty ()) throw Error { "A key needs a label" };
+        keys.push_back (k);
+      }
+    }
+
     end_watch ();
     auto w = new Watch;
     w->triggers = triggers;
+    w->keys     = keys;
     w->r        = r;
     w->items    = items;
     w->interval = std::clamp (a.value ("interval_ms", 10), 1, 5000);
@@ -1148,7 +1299,27 @@ static json tool_watch (const json& a)
 
   require (MEMORY, "Watching");
   if (! g_watch) throw Error { "Nothing is being watched" };
-  if (action != "read" && action != "stop") throw Error { "action must be start, read or stop" };
+  if (action != "read" && action != "stop" && action != "mark" && action != "save") throw Error { "action must be start, read, stop, mark or save" };
+
+  if (action == "mark")
+  {
+    const string label = a.value ("label", "");
+    if (label.empty ()) throw Error { "label is missing" };
+    AcquireSRWLockExclusive (&g_watch->lock);
+    const bool   over = g_watch->done != 0 || g_watch->events.size () >= 20000;
+    const double t    = ms_of (g_watch->t);
+    if (! over) g_watch->events.push_back ({ { "t", t }, { "mark", label } });
+    ReleaseSRWLockExclusive (&g_watch->lock);
+    if (over) throw Error { "The watch has ended" };
+    return { { "marked", label }, { "t", t } };
+  }
+  if (action == "save")
+  {
+    AcquireSRWLockExclusive (&g_watch->lock);
+    const Watch copy_of_data = *g_watch; // Writing the file must not delay the watch
+    ReleaseSRWLockExclusive (&g_watch->lock);
+    return { { "file", utf8 (save_watch (copy_of_data)) }, { "rows", copy_of_data.events.size () } };
+  }
 
   if (action == "stop") { InterlockedExchange (&g_watch->stop, 1); WaitForSingleObject (g_watch->thread, INFINITE); }
 
@@ -1159,14 +1330,19 @@ static json tool_watch (const json& a)
                from  = (size_t)std::max (a.value ("from", 0), 0);
 
   json events = json::array (), items = json::array ();
+  const bool summary = a.value ("summary", false);
+  json       parts;
+  if (summary) parts = watch_summary (w);
+
   size_t i = from;
-  for (; i < w.events.size () && events.size () < limit; ++i) events.push_back (w.events [i]);
+  for (; ! summary && i < w.events.size () && events.size () < limit; ++i) events.push_back (w.events [i]);
   for (size_t k = 0; k < w.items.size (); ++k)
     items.push_back ({ { "item", w.items [k].text }, { "changes", w.changes [k] }, { "now", w.last [k] } });
 
   json out = { { "running", w.done == 0 }, { "samples", w.samples }, { "items", items }, { "events", events },
                { "total_events", w.events.size () } };
-  if (i < w.events.size ()) out ["next_from"] = i;
+  if (summary) { out.erase ("events"); out ["parts"] = parts; }
+  else if (i < w.events.size ()) out ["next_from"] = i;
   if (! w.triggers.empty ()) { out ["notifications"] = w.fired; if (w.fired) out ["last_notification"] = w.notified; }
   if (w.full)               out ["warning"]   = "Too many changes; the last ones were not kept";
   ReleaseSRWLockExclusive (&w.lock);

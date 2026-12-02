@@ -1,0 +1,706 @@
+// Tools that show what the game is doing: stacks of its threads, and input. Part of server.cpp.
+//
+// Nothing here runs in the game, and it also works while the game is hung.
+
+// ---- Stacks: unwinding ----------------------------------------------------------------
+
+struct RuntimeFunction { DWORD begin, end, unwind; };
+
+struct StackModule
+{
+  Mod                           mod;
+  bool                          loaded = false;
+  std::vector <RuntimeFunction> functions; // 64-bit only, sorted
+  std::map <DWORD, string>      exports;   // rva -> name
+};
+
+// What is needed to walk and to name stacks. Symbols are only used of Special K, from the PDB next to it: nothing is
+// looked for elsewhere, and nothing is downloaded.
+class Walker
+{
+public:
+  Walker (const Reader& r) : m_r (r)
+  {
+    for (auto& m : r.mods) m_mods.push_back ({ m });
+
+    m_options = SymGetOptions ();
+    SymSetOptions (SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_EXACT_SYMBOLS | SYMOPT_FAIL_CRITICAL_ERRORS |
+                   SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_NO_PROMPTS | SYMOPT_DISABLE_SYMSRV_AUTODETECT);
+
+    // Any number that nothing else in this process uses: the process itself is read by m_r
+    for (auto& m : r.mods)
+    {
+      if (! is_special_k (m.path)) continue;
+      if (! SymInitializeW (session (), folder_of (m.path).c_str (), FALSE)) break;
+      m_initialized = true;
+
+      IMAGEHLP_MODULEW64 info = { sizeof (info) };
+      m_symbols = SymLoadModuleExW (session (), nullptr, m.path.c_str (), nullptr, m.base, (DWORD)m.size, nullptr, 0) &&
+                  SymGetModuleInfoW64 (session (), m.base, &info) && info.SymType == SymPdb && ! info.PdbUnmatched;
+      m_sk = m.base;
+      break;
+    }
+  }
+
+  ~Walker ()
+  {
+    if (m_initialized) SymCleanup (session ());
+    SymSetOptions (m_options);
+  }
+
+  Walker (const Walker&) = delete;
+
+  bool symbols (void) const { return m_symbols; }
+
+  // Addresses of the frames, the current one first. The thread is only paused while its registers and stack are copied.
+  std::vector <u64> walk (DWORD tid, int depth)
+  {
+    HANDLE thread = OpenThread (THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (! thread) return { };
+
+    alignas (16) CONTEXT c = { };
+    WOW64_CONTEXT        w = { };
+    bool                 ok;
+
+    if (SuspendThread (thread) == (DWORD)-1) { CloseHandle (thread); return { }; }
+
+    if (m_r.x64) { c.ContextFlags = CONTEXT_FULL;       ok = GetThreadContext      (thread, &c); }
+    else         { w.ContextFlags = WOW64_CONTEXT_FULL; ok = Wow64GetThreadContext (thread, &w); }
+
+    m_low  = m_r.x64 ? c.Rsp : w.Esp;
+    m_high = m_low;
+    MEMORY_BASIC_INFORMATION b;
+    if (ok && VirtualQueryEx (m_r.process, (LPCVOID)(uintptr_t)m_low, &b, sizeof (b)) && b.State == MEM_COMMIT)
+    {
+      const u64 top = (u64)(uintptr_t)b.BaseAddress + b.RegionSize;
+      m_stack.resize ((size_t)std::min <u64> (top - m_low, 128 << 10));
+      if (m_r.read (m_low, m_stack.data (), m_stack.size ())) m_high = m_low + m_stack.size ();
+    }
+
+    ResumeThread (thread);
+
+    std::vector <u64> frames;
+    if (ok)
+    {
+      STACKFRAME64 f = { };
+      f.AddrPC.Offset    = m_r.x64 ? c.Rip : w.Eip;
+      f.AddrStack.Offset = m_low;
+      f.AddrFrame.Offset = m_r.x64 ? c.Rbp : w.Ebp;
+      f.AddrPC.Mode      = f.AddrStack.Mode = f.AddrFrame.Mode = AddrModeFlat;
+
+      s_this = this;
+      for (int i = 0; i < depth; ++i)
+      {
+        if (! StackWalk64 (m_r.x64 ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_I386, session (), thread, &f,
+                           m_r.x64 ? (void *)&c : (void *)&w, read_memory, function_table, module_base, nullptr) || ! f.AddrPC.Offset)
+          break;
+        frames.push_back (f.AddrPC.Offset);
+        if (frames.size () > 1 && f.AddrPC.Offset == f.AddrReturn.Offset) break;
+      }
+      s_this = nullptr;
+    }
+    CloseHandle (thread);
+    return frames;
+  }
+
+  // Frames other than the first are return addresses: the call is before them
+  const string& name (u64 address, bool first)
+  {
+    const u64 at = first ? address : address - 1;
+    auto      it = m_names.find (at);
+    if (it == m_names.end ()) it = m_names.emplace (at, make_name (address, at)).first;
+    return it->second;
+  }
+
+private:
+  HANDLE session (void) const { return (HANDLE)this; }
+
+  StackModule* module_of (u64 address)
+  {
+    for (auto& m : m_mods)
+      if (address >= m.mod.base && address < m.mod.base + m.mod.size) { load (m); return &m; }
+    return nullptr;
+  }
+
+  void load (StackModule& m)
+  {
+    if (m.loaded) return;
+    m.loaded = true;
+
+    std::vector <BYTE> h (4096);
+    if (! m_r.read (m.mod.base, h.data (), h.size ())) return;
+    DWORD pe;
+    memcpy (&pe, h.data () + 0x3C, 4);
+    if (pe > h.size () - 400) return;
+
+    // Directories: 0 exports, 3 functions. A 32-bit module in a 64-bit process, and the other way around, has neither here
+    WORD magic;
+    memcpy (&magic, h.data () + pe + 24, 2);
+    const DWORD dirs = pe + 24 + (magic == 0x20b ? 112 : 96);
+    DWORD exp [2], fun [2];
+    memcpy (exp, h.data () + dirs,          8);
+    memcpy (fun, h.data () + dirs + 3 * 8,  8);
+
+    if (magic == 0x20b && fun [0] && fun [1] < (64 << 20) && fun [0] + (u64)fun [1] <= m.mod.size)
+    {
+      m.functions.resize (fun [1] / sizeof (RuntimeFunction));
+      if (! m_r.read (m.mod.base + fun [0], m.functions.data (), m.functions.size () * sizeof (RuntimeFunction))) m.functions.clear ();
+    }
+
+    if (exp [0] && exp [1] >= 40 && exp [1] < (16 << 20) && exp [0] + (u64)exp [1] <= m.mod.size)
+    {
+      std::vector <BYTE> e (exp [1]);
+      if (m_r.read (m.mod.base + exp [0], e.data (), e.size ()))
+      {
+        auto d = [&](u64 rva) -> DWORD { DWORD v = 0; if (rva >= exp [0] && rva + 4 <= exp [0] + e.size ()) memcpy (&v, e.data () + (rva - exp [0]), 4); return v; };
+        const DWORD count = d (exp [0] + 24), functions = d (exp [0] + 28), names = d (exp [0] + 32), ordinals = d (exp [0] + 36);
+
+        for (DWORD i = 0; i < count && i < 100000; ++i)
+        {
+          const DWORD name = d (names + 4ull * i);
+          const u64   o    = ordinals + 2ull * i;
+          if (name < exp [0] || name >= exp [0] + e.size () || o < exp [0] || o + 2 > exp [0] + e.size ()) continue;
+          WORD ordinal;
+          memcpy (&ordinal, e.data () + (o - exp [0]), 2);
+          const DWORD rva = d (functions + 4ull * ordinal);
+          if (! rva || (rva >= exp [0] && rva < exp [0] + e.size ())) continue; // Forwarded
+          const char* s = (const char *)e.data () + (name - exp [0]);
+          m.exports.emplace (rva, string (s, strnlen (s, e.size () - (name - exp [0]))));
+        }
+      }
+    }
+  }
+
+  const RuntimeFunction* function_at (StackModule& m, DWORD rva) const
+  {
+    auto it = std::upper_bound (m.functions.begin (), m.functions.end (), rva, [](DWORD v, const RuntimeFunction& f) { return v < f.begin; });
+    if (it == m.functions.begin ()) return nullptr;
+    --it;
+    return rva < it->end ? &*it : nullptr;
+  }
+
+  string make_name (u64 address, u64 at)
+  {
+    StackModule* m = module_of (at);
+    if (! m) return hex_text (address) + " (no module)";
+
+    const string place = m_r.text (address);
+
+    if (m_symbols && m->mod.base == m_sk)
+    {
+      alignas (SYMBOL_INFOW) BYTE buf [sizeof (SYMBOL_INFOW) + 512 * sizeof (wchar_t)] = { };
+      auto s = (SYMBOL_INFOW *)buf;
+      s->SizeOfStruct = sizeof (SYMBOL_INFOW);
+      s->MaxNameLen   = 512;
+      DWORD64 disp    = 0;
+      if (SymFromAddrW (session (), at, &disp, s))
+      {
+        string n = m->mod.name + "!" + utf8 (s->Name) + "+" + hex_text (address - s->Address);
+        IMAGEHLP_LINEW64 l = { sizeof (l) };
+        DWORD            d = 0;
+        if (SymGetLineFromAddrW64 (session (), at, &d, &l) && l.LineNumber < 0xf00000)
+          n += " (" + utf8 (file_of (l.FileName)) + ":" + std::to_string (l.LineNumber) + ")";
+        return n;
+      }
+    }
+
+    const DWORD rva = (DWORD)(at - m->mod.base);
+    auto        e   = m->exports.upper_bound (rva);
+    if (e != m->exports.begin ())
+    {
+      --e;
+      // Only if it is that function, and not merely the last one that has a name
+      const RuntimeFunction* f = function_at (*m, rva);
+      if (f ? f->begin == e->first : ! m_r.x64 && rva - e->first < 0x80)
+        return m->mod.name + "!" + e->second + "+" + hex_text (address - m->mod.base - e->first);
+    }
+
+    // Without a name, at least which function: sk_code can disassemble it
+    if (const RuntimeFunction* f = function_at (*m, rva))
+      if (f->begin != rva) return place + " (in " + m_r.text (m->mod.base + f->begin) + ")";
+    return place;
+  }
+
+  // Called by StackWalk64. The stack is the copy, taken while the thread was paused
+  static BOOL CALLBACK read_memory (HANDLE, DWORD64 at, PVOID to, DWORD bytes, LPDWORD done)
+  {
+    Walker& w = *s_this;
+    *done = 0;
+    if (at >= w.m_low && at < w.m_high)
+    {
+      if (bytes > w.m_high - at) return FALSE;
+      memcpy (to, w.m_stack.data () + (size_t)(at - w.m_low), bytes);
+    }
+    else if (! w.m_r.read (at, to, bytes)) return FALSE;
+    *done = bytes;
+    return TRUE;
+  }
+
+  static PVOID CALLBACK function_table (HANDLE, DWORD64 at)
+  {
+    Walker& w = *s_this;
+    if (! w.m_r.x64) return w.m_symbols ? SymFunctionTableAccess64 (w.session (), at) : nullptr;
+
+    StackModule* m = w.module_of (at);
+    return m ? (PVOID)w.function_at (*m, (DWORD)(at - m->mod.base)) : nullptr;
+  }
+
+  static DWORD64 CALLBACK module_base (HANDLE, DWORD64 at)
+  {
+    StackModule* m = s_this->module_of (at);
+    return m ? m->mod.base : 0;
+  }
+
+  static inline Walker* s_this = nullptr;
+
+  const Reader&              m_r;
+  std::vector <StackModule>  m_mods;
+  std::map <u64, string>     m_names;
+  std::vector <BYTE>         m_stack;
+  u64                        m_low = 0, m_high = 0, m_sk = 0;
+  DWORD                      m_options     = 0;
+  bool                       m_initialized = false, m_symbols = false;
+};
+
+// ---- Stacks: the tool ---------------------------------------------------------------
+
+static std::vector <DWORD> threads_of (DWORD pid)
+{
+  std::vector <DWORD> list;
+  HANDLE        snap = CreateToolhelp32Snapshot (TH32CS_SNAPTHREAD, 0);
+  THREADENTRY32 e    = { sizeof (e) };
+  if (snap == INVALID_HANDLE_VALUE) return list;
+  if (Thread32First (snap, &e)) do if (e.th32OwnerProcessID == pid) list.push_back (e.th32ThreadID); while (Thread32Next (snap, &e));
+  CloseHandle (snap);
+  return list;
+}
+
+struct ThreadInfo
+{
+  DWORD  tid;
+  string name;
+  bool   window = false;
+  double cpu = 0, used = 0; // Milliseconds in all, and while sampled
+
+  static double time (DWORD tid)
+  {
+    FILETIME a, b, k, u;
+    HANDLE   h  = OpenThread (THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    double   ms = 0;
+    if (h && GetThreadTimes (h, &a, &b, &k, &u))
+      ms = (double)((((u64)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((u64)u.dwHighDateTime << 32) | u.dwLowDateTime)) / 10000;
+    if (h) CloseHandle (h);
+    return ms;
+  }
+
+  static string name_of (DWORD tid)
+  {
+    string s;
+    PWSTR  w = nullptr;
+    HANDLE h = OpenThread (THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    if (h && SUCCEEDED (GetThreadDescription (h, &w)) && w) { s = utf8 (w); LocalFree (w); }
+    if (h) CloseHandle (h);
+    return s.substr (0, 100);
+  }
+};
+
+// Which thread waits for which other one. Windows knows this of mutexes, critical sections and sent messages, but not of
+// events or slim locks.
+static json wait_chain (HWCT session, DWORD tid, const std::map <DWORD, string>& names)
+{
+  WAITCHAIN_NODE_INFO n [WCT_MAX_NODE_COUNT] = { };
+  DWORD count = WCT_MAX_NODE_COUNT;
+  BOOL  cycle = FALSE;
+  if (! GetThreadWaitChain (session, 0, WCTP_GETINFO_ALL_FLAGS, tid, &count, n, &cycle) || count < 2) return nullptr;
+
+  static const char* types [] = { "?", "critical section", "sent message", "mutex", "ALPC", "COM", "thread wait", "process wait", "thread",
+                                  "COM activation", "unknown", "socket", "SMB" };
+  json chain = json::array ();
+  bool other = false;
+  for (DWORD i = 1; i < std::min <DWORD> (count, WCT_MAX_NODE_COUNT); ++i)
+  {
+    if (n [i].ObjectType == WctThreadType)
+    {
+      const DWORD t = n [i].ThreadObject.ThreadId;
+      json j = { { "thread", t } };
+      auto it = names.find (t);
+      if (it == names.end ()) j ["process"] = n [i].ThreadObject.ProcessId;
+      else if (! it->second.empty ()) j ["name"] = it->second;
+      chain.push_back (j);
+      other = true;
+    }
+    else chain.push_back (types [(unsigned)n [i].ObjectType < _countof (types) ? n [i].ObjectType : 0]);
+  }
+  if (! other) return nullptr;
+  return { { "waits_for", chain }, { "deadlock", cycle != FALSE } };
+}
+
+static json tool_stacks (const json& a)
+{
+  require (MEMORY, "Reading stacks");
+  const Reader r = reader ();
+
+  const int    samples  = std::clamp (a.value ("samples", 1), 1, 2000),
+               interval = std::clamp (a.value ("interval_ms", 10), 1, 1000),
+               depth    = std::clamp (a.value ("depth", 24), 1, 100);
+  const size_t limit    = (size_t)std::clamp (a.value ("limit", samples > 1 ? 5 : 30), 1, 500);
+  const string filter   = lower (a.value ("filter", ""));
+
+  if ((long long)samples * interval > 20000) throw Error { "Samples times interval must be at most 20 seconds" };
+
+  // Threads
+  std::vector <ThreadInfo> all;
+  std::map <DWORD, string> names;
+  const DWORD gui = GetWindowThreadProcessId (main_window (g_game.pid), nullptr);
+  for (DWORD t : threads_of (g_game.pid))
+  {
+    ThreadInfo i { t, ThreadInfo::name_of (t), t == gui };
+    i.cpu = ThreadInfo::time (t);
+    names [t] = i.name;
+    all.push_back (i);
+  }
+  if (all.empty ()) throw Error { "The game's threads cannot be listed" };
+
+  std::vector <ThreadInfo> chosen;
+  if (a.contains ("threads"))
+  {
+    for (auto& s : strings_of (a, "threads", 64))
+    {
+      const DWORD tid = strtoul (s.c_str (), nullptr, 0);
+      size_t before = chosen.size ();
+      for (auto& t : all) if (tid ? t.tid == tid : lower (t.name).find (lower (s)) != string::npos) chosen.push_back (t);
+      if (chosen.size () == before) throw Error { "The game has no thread " + s };
+    }
+  }
+  else if (samples > 1)
+  {
+    // The ones that are busy, and the one with the window
+    Sleep (250);
+    for (auto& t : all) t.used = ThreadInfo::time (t.tid) - t.cpu;
+    std::stable_sort (all.begin (), all.end (), [](const ThreadInfo& x, const ThreadInfo& y) { return x.used > y.used; });
+    for (auto& t : all) if (t.window || (chosen.size () < 8 && t.used > 0)) chosen.push_back (t);
+  }
+  else
+  {
+    chosen = all;
+    std::stable_sort (chosen.begin (), chosen.end (), [](const ThreadInfo& x, const ThreadInfo& y)
+                      { return x.window != y.window ? x.window : x.cpu > y.cpu; });
+  }
+
+  Walker walker (r);
+  json   out;
+
+  auto about = [&](const ThreadInfo& t)
+  {
+    json j = { { "thread", t.tid }, { "cpu_ms", (long long)t.cpu } };
+    if (! t.name.empty ()) j ["name"]   = t.name;
+    if (t.window)          j ["window"] = true;
+    return j;
+  };
+  auto text = [&](const std::vector <u64>& pcs)
+  {
+    json f = json::array ();
+    for (size_t i = 0; i < pcs.size (); ++i) f.push_back (walker.name (pcs [i], i == 0));
+    return f;
+  };
+  auto shown = [&](const ThreadInfo& t, const json& frames)
+  {
+    if (filter.empty () || lower (t.name).find (filter) != string::npos) return true;
+    for (auto& f : frames) if (lower (f.get <string> ()).find (filter) != string::npos) return true;
+    return false;
+  };
+
+  if (samples == 1)
+  {
+    HWCT wct = OpenThreadWaitChainSession (0, nullptr);
+    std::vector <json> groups;
+    size_t hidden = 0;
+
+    for (auto& t : chosen)
+    {
+      const json frames = text (walker.walk (t.tid, depth));
+      if (! shown (t, frames)) continue;
+
+      json j = about (t), wait = wct ? wait_chain (wct, t.tid, names) : json ();
+      if (! wait.is_null ()) j.update (wait);
+
+      // Threads with the same stack, such as idle workers
+      json* same = nullptr;
+      for (auto& g : groups) if (! frames.empty () && g ["frames"] == frames) same = &g;
+      if (same) (*same) ["threads"].push_back (j);
+      else if (groups.size () >= limit && wait.is_null ()) ++hidden;
+      else groups.push_back ({ { "threads", json::array ({ j }) }, { "frames", frames } });
+    }
+    if (wct) CloseThreadWaitChainSession (wct);
+
+    out = { { "total_threads", all.size () }, { "stacks", groups } };
+    if (hidden) out ["not_shown"] = hidden;
+  }
+  else
+  {
+    struct Seen { std::map <std::vector <u64>, int> stacks; int count = 0; };
+    std::vector <Seen> seen (chosen.size ());
+
+    for (auto& t : chosen) t.used = -ThreadInfo::time (t.tid);
+
+    LARGE_INTEGER f, start, now;
+    QueryPerformanceFrequency (&f);
+    QueryPerformanceCounter   (&start);
+    timeBeginPeriod (1);
+    int taken = 0;
+    for (; taken < samples; ++taken)
+    {
+      for (size_t i = 0; i < chosen.size (); ++i)
+      {
+        auto pcs = walker.walk (chosen [i].tid, depth);
+        if (pcs.empty ()) continue;
+        ++seen [i].stacks [pcs];
+        ++seen [i].count;
+      }
+      QueryPerformanceCounter (&now);
+      const double ms = (double)(now.QuadPart - start.QuadPart) * 1000 / (double)f.QuadPart, next = (taken + 1.0) * interval;
+      if (ms > 30000 || ! running ()) { ++taken; break; }
+      if (next > ms) Sleep ((DWORD)(next - ms) + 1);
+    }
+    timeEndPeriod (1);
+    QueryPerformanceCounter (&now);
+    const double seconds = (double)(now.QuadPart - start.QuadPart) / (double)f.QuadPart;
+
+    json list = json::array ();
+    std::map <string, std::pair <int, int>> functions; // Self, total
+    int total = 0;
+
+    for (size_t i = 0; i < chosen.size (); ++i)
+    {
+      auto& t = chosen [i];
+      t.used += ThreadInfo::time (t.tid);
+
+      // The same calls, whatever the exact instruction in the current function
+      std::map <std::vector <string>, int> merged;
+      for (auto& s : seen [i].stacks)
+      {
+        json frames = text (s.first);
+        if (! shown (t, frames)) continue;
+        std::set <string> once;
+        for (size_t k = 0; k < frames.size (); ++k)
+        {
+          // The function, without where in it
+          string       n    = frames [k];
+          const size_t in   = n.find (" (in ");
+          const size_t plus = n.rfind ('+', n.find (" ("));
+          const string fn   = in != string::npos                                ? n.substr (in + 5, n.size () - in - 6) :
+                              n.find ('!') != string::npos && plus != string::npos ? n.substr (0, plus) : n;
+          if (k == 0) { functions [fn].first += s.second; frames [0] = fn; }
+          if (once.insert (fn).second) functions [fn].second += s.second;
+        }
+        merged [frames.get <std::vector <string>> ()] += s.second;
+        total += s.second;
+      }
+      if (merged.empty ()) continue;
+
+      std::vector <std::pair <int, std::vector <string>>> top;
+      for (auto& m : merged) top.push_back (std::make_pair (m.second, m.first));
+      std::stable_sort (top.begin (), top.end (), [](auto& x, auto& y) { return x.first > y.first; });
+
+      json j = about (t), s = json::array ();
+      j.erase ("cpu_ms");
+      j ["cpu_percent"] = (int)(t.used / (seconds * 10) + .5);
+      j ["samples"]     = seen [i].count;
+      for (size_t k = 0; k < top.size () && k < limit; ++k)
+        s.push_back ({ { "percent", (int)(100.0 * top [k].first / seen [i].count + .5) }, { "frames", json (top [k].second) } });
+      j ["stacks"] = s;
+      if (top.size () > limit) j ["other_stacks"] = top.size () - limit;
+      list.push_back (j);
+    }
+
+    std::vector <std::pair <string, std::pair <int, int>>> top (functions.begin (), functions.end ());
+    std::stable_sort (top.begin (), top.end (), [](auto& x, auto& y) { return x.second.second > y.second.second; });
+    json fn = json::array ();
+    for (size_t i = 0; i < top.size () && i < 25; ++i)
+      fn.push_back ({ { "function", top [i].first }, { "self", top [i].second.first }, { "total", top [i].second.second } });
+
+    out = { { "samples", taken }, { "seconds", seconds }, { "threads", list }, { "all_samples", total }, { "functions", fn },
+            { "note", "Samples count time, also while waiting. Use cpu_percent to tell working from waiting" } };
+  }
+
+  if (! walker.symbols ()) out ["symbols"] = "No matching PDB next to Special K: its functions have no names";
+  if (! r.x64)             out ["warning"] = "32-bit stacks can be incomplete, or have frames that are not real. Who waits for whom is mostly unknown: no deadlock shown does not mean that there is none";
+  return out;
+}
+
+// ---- Input -------------------------------------------------------------------------
+
+static string key_name (int vk)
+{
+  static const std::map <int, const char*> names = {
+    { 1, "left mouse" }, { 2, "right mouse" }, { 4, "middle mouse" }, { 5, "mouse 4" }, { 6, "mouse 5" }, { 8, "backspace" }, { 9, "tab" },
+    { 13, "enter" }, { 16, "shift" }, { 17, "ctrl" }, { 18, "alt" }, { 20, "caps lock" }, { 27, "escape" }, { 32, "space" }, { 33, "page up" },
+    { 34, "page down" }, { 35, "end" }, { 36, "home" }, { 37, "left" }, { 38, "up" }, { 39, "right" }, { 40, "down" }, { 45, "insert" },
+    { 46, "delete" }, { 91, "left windows" }, { 92, "right windows" }, { 160, "left shift" }, { 161, "right shift" }, { 162, "left ctrl" },
+    { 163, "right ctrl" }, { 164, "left alt" }, { 165, "right alt" } };
+
+  auto it = names.find (vk);
+  if (it != names.end ()) return it->second;
+  if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) return string (1, (char)vk);
+  if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string (vk - VK_F1 + 1);
+  char s [16];
+  sprintf_s (s, "key %02Xh", vk);
+  return s;
+}
+
+struct Pad { WORD buttons; BYTE lt, rt; short lx, ly, rx, ry; };
+
+static string pad_buttons (WORD b)
+{
+  static const char* names [] = { "up", "down", "left", "right", "start", "back", "left stick", "right stick", "LB", "RB", "guide", "?", "A", "B", "X", "Y" };
+  string s;
+  for (int i = 0; i < 16; ++i) if (b & (1 << i)) s += (s.empty () ? "" : ", ") + string (names [i]);
+  return s;
+}
+
+static json tool_input (const json& a)
+{
+  require (MEMORY, "Reading input");
+
+  const double seconds = std::clamp (a.value ("seconds", 1.0), 0.1, 30.0);
+
+  Reader             r;
+  std::vector <Item> items;
+  if (a.contains ("items"))
+  {
+    r = reader ();
+    for (auto& s : strings_of (a, "items", 64))
+    {
+      items.push_back (item_of (r, s));
+      if (items.back ().count != 1) throw Error { "Single values only: " + s };
+    }
+  }
+
+  // Not linked, as the game may be the only one that uses it
+  struct State { DWORD packet; Pad pad; };
+  static HMODULE xinput = LoadLibraryExW (L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  auto get = xinput ? (DWORD (WINAPI *)(DWORD, State *))GetProcAddress (xinput, "XInputGetState") : nullptr;
+
+  const HWND hwnd = main_window (g_game.pid);
+
+  std::map <int, int>    held;
+  std::map <string, int> gui_flags;
+  struct Value { json first, last; int changes = 0; };
+  std::vector <Value> values (items.size ());
+  struct PadSeen { bool on = false; std::map <WORD, int> buttons; Pad last = { }, most = { }; DWORD first = 0, packet = 0; } pads [4];
+  for (DWORD i = 0; get && i < 4; ++i)
+  {
+    State s = { };
+    if (get (i, &s) == ERROR_SUCCESS) { pads [i].on = true; pads [i].first = s.packet; }
+  }
+
+  int samples = 0, front = 0;
+  for (const ULONGLONG end = GetTickCount64 () + (ULONGLONG)(seconds * 1000); samples == 0 || GetTickCount64 () < end; Sleep (15))
+  {
+    ++samples;
+
+    // Keys pressed in other programs are nobody's business
+    DWORD owner = 0;
+    GetWindowThreadProcessId (GetForegroundWindow (), &owner);
+    const bool mine = owner == g_game.pid;
+    front += mine;
+
+    for (int vk = 1; vk < 255; ++vk)
+    {
+      const bool harmless = (vk <= 6 && vk != 3) || (vk >= VK_SHIFT && vk <= VK_MENU) || (vk >= VK_LSHIFT && vk <= VK_RMENU);
+      if ((mine || harmless) && (GetAsyncKeyState (vk) & 0x8000)) ++held [vk];
+    }
+
+    for (DWORD i = 0; get && i < 4; ++i)
+    {
+      State s = { };
+      if (! pads [i].on || get (i, &s) != ERROR_SUCCESS) continue;
+      auto& p = pads [i];
+      ++p.buttons [s.pad.buttons];
+      p.packet = s.packet;
+      p.last   = s.pad;
+      auto most = [](auto& m, auto v) { if (abs ((int)v) > abs ((int)m)) m = v; };
+      most (p.most.lx, s.pad.lx); most (p.most.ly, s.pad.ly); most (p.most.rx, s.pad.rx); most (p.most.ry, s.pad.ry);
+      most (p.most.lt, s.pad.lt); most (p.most.rt, s.pad.rt);
+    }
+
+    for (size_t i = 0; i < items.size (); ++i)
+    {
+      json v;
+      try
+      {
+        BYTE b [8] = { };
+        if (! r.read (resolve (r, items [i].address), b, (size_t)size_of (r, items [i].type))) throw Error { "" };
+        v = value_json (r, items [i].type, b);
+      }
+      catch (const Error&) { v = "unreadable"; }
+      if (samples == 1) values [i].first = v;
+      else if (v != values [i].last) ++values [i].changes;
+      values [i].last = v;
+    }
+  }
+
+  auto percent = [&](int n) { return (int)(100.0 * n / samples + .5); };
+
+  json keys = json::array (), pad = json::array (), notes = json::array ();
+  for (auto& k : held) keys.push_back ({ { "key", key_name (k.first) }, { "down_percent", percent (k.second) } });
+
+  for (int i = 0; i < 4; ++i)
+  {
+    auto& p = pads [i];
+    if (! p.on) continue;
+    json down = json::object ();
+    std::map <string, int> each;
+    for (auto& b : p.buttons) for (int k = 0; k < 16; ++k) if (b.first & (1 << k)) each [pad_buttons ((WORD)(1 << k))] += b.second;
+    for (auto& e : each) down [e.first] = percent (e.second);
+    pad.push_back ({ { "slot", i }, { "buttons_down_percent", down },
+                     { "now",  { { "left", { p.last.lx, p.last.ly } }, { "right", { p.last.rx, p.last.ry } }, { "triggers", { p.last.lt, p.last.rt } } } },
+                     { "most", { { "left", { p.most.lx, p.most.ly } }, { "right", { p.most.rx, p.most.ry } }, { "triggers", { p.most.lt, p.most.rt } } } },
+                     { "packets", p.packet - p.first } });
+  }
+
+  json out = { { "seconds", seconds }, { "samples", samples }, { "game_in_front_percent", percent (front) }, { "keys_and_mouse", keys }, { "xinput", pad } };
+
+  if (front < samples)
+    notes.push_back ("The game was not in front all the time. Meanwhile, only mouse buttons and shift, ctrl and alt were looked at");
+  if (hwnd)
+  {
+    GUITHREADINFO g = { sizeof (g) };
+    POINT         c;
+    RECT          clip;
+    if (GetGUIThreadInfo (GetWindowThreadProcessId (hwnd, nullptr), &g))
+    {
+      auto which = [&](HWND h) -> json { if (! h) return nullptr; return h == hwnd ? json ("game") : json (title_of (h).empty () ? "other" : title_of (h)); };
+      out ["window"] = { { "active", which (g.hwndActive) }, { "focus", which (g.hwndFocus) }, { "capture", which (g.hwndCapture) } };
+      if (g.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE))
+        notes.push_back ("The window is in a menu: its thread does not return until that ends. Alt can open one");
+      if (g.flags & GUI_INMOVESIZE) notes.push_back ("The window is being moved or resized: its thread does not return until that ends");
+    }
+    if (GetCursorPos (&c) && ScreenToClient (hwnd, &c)) out ["cursor_in_client_area"] = { c.x, c.y };
+    if (GetClipCursor (&clip)) out ["cursor_limited_to"] = rect_json (clip);
+    if (IsHungAppWindow (hwnd)) notes.push_back ("The window does not respond. sk_stacks shows what its thread does");
+  }
+
+  if (! items.empty ())
+  {
+    json list = json::array ();
+    for (size_t i = 0; i < items.size (); ++i)
+    {
+      json j = { { "item", items [i].text }, { "value", values [i].last }, { "changes", values [i].changes } };
+      if (values [i].changes) j ["first"] = values [i].first;
+      list.push_back (j);
+    }
+    out ["game"] = list;
+  }
+
+  try
+  {
+    json s = json::object (), found = ask_bridge ({ { "op", "get" }, { "names", known_names ("Input") } }, 3000) ["found"];
+    for (auto& x : found.items ()) if (x.value ().contains ("value")) s [x.key ()] = x.value () ["value"];
+    out ["special_k"] = s;
+  }
+  catch (const Error& e) { notes.push_back ("Special K's input settings: " + e.text); }
+
+  if (! notes.empty ()) out ["notes"] = notes;
+  return out;
+}
