@@ -21,6 +21,11 @@ the game is hung, if it was attached before, or its bridge can still be reached.
   symbol server with a cache in `%LOCALAPPDATA%\sk-devtools\symbols`. **It downloads** what is not cached, so the first time can take
   minutes. Downloading needs the Windows SDK's debuggers (Debugging Tools for Windows): Windows' own `dbghelp.dll` cannot, and without
   them only PDBs already in the cache are used. `symbols` in the result lists the modules with and without a PDB.
+- In a Unity game, `UnityPlayer.dll`'s PDB is also asked of **Unity's symbol server** (`http://symbolserver.unity3d.com/`, plain HTTP, cached
+  in `%LOCALAPPDATA%\sk-devtools\symbols`), unless the symbol path already has it. Only for that module, so Unity's server is not told which
+  other modules the game has. Unity has the PDBs of its released players, with lines, about 210 MB for each Unity version and architecture;
+  `unity_path` in `symbols` says when it was asked. The game's own scripts (Mono's compiled code, or `GameAssembly.dll` with IL2CPP) have no
+  PDB there, nor does a player that a studio built itself, nor one built into the exe (before Unity 2017.2).
 - `deadlock` and `waits_for` come from Windows, which knows mutexes, critical sections and sent messages. **It does not know events and slim locks
   (SRW locks)**, and not much about 32-bit games.
 - Samples count time, also while a thread waits. `cpu_percent` tells working from waiting. `functions` counts all shown threads together.
@@ -176,7 +181,7 @@ fullscreen, D3D12, and swap chains made while tracing.
 
 After 0.7.0, in Helltaker (a Unity game, 64-bit and 32-bit, SK 26.11.4.1 as a local `dxgi.dll`): a screenshot, a trace with Unity's
 `ResizeBuffers` and Special K's `SetColorSpace1`, both named; `sk_config` with the global folder found through the registry; `sk_watch`
-of SK variables while the frame limit changed; Windows' modules named from the symbol server (Unity's own have no PDB there); and dumps
+of SK variables while the frame limit changed; Windows' modules named from the symbol server, and later `UnityPlayer.dll` (64-bit) with names and lines from Unity's; and dumps
 opened in cdb, with their comment and stacks. That test found, and these were fixed: the taskbar in front of the game was not counted as
 covering it; `stop` said the trace was still recording; `sk_watch` missed a variable's last change; its reads of variables filled the
 bridge's log (they are now left out of it); and a 32-bit `stacks` dump had no 32-bit stacks (now checked in cdb by `memory.ps1` too).

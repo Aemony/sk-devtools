@@ -28,6 +28,16 @@ static string symbol_path (bool* can_download)
   return "srv*" + utf8 (local) + "\\sk-devtools\\symbols*https://msdl.microsoft.com/download/symbols";
 }
 
+// Unity publishes the PDBs of its released players (UnityPlayer.dll), with lines. Asked only for that module's PDB, so that
+// Unity's server does not learn which other modules the game has. Empty when the symbol path already has it
+static string unity_symbol_path (const string& path)
+{
+  if (lower (path).find ("symbolserver.unity3d.com") != string::npos) return { };
+  wchar_t local [MAX_PATH] = { };
+  GetEnvironmentVariableW (L"LOCALAPPDATA", local, MAX_PATH - 1);
+  return "srv*" + utf8 (local) + "\\sk-devtools\\symbols*http://symbolserver.unity3d.com/";
+}
+
 // What is needed to walk and to name stacks. Symbols are only used of Special K, from the PDB next to it: nothing is
 // looked for elsewhere, and nothing is downloaded. Unless server: then of every module, from the symbol path, which
 // can download them.
@@ -49,7 +59,8 @@ public:
       wstring sk_folder;
       for (auto& m : r.mods) if (is_special_k (m.path)) sk_folder = folder_of (m.path) + L";";
       m_path = symbol_path (&m_download);
-      if (! SymInitializeW (session (), (sk_folder + wide (m_path)).c_str (), FALSE)) return;
+      m_full = sk_folder + wide (m_path);
+      if (! SymInitializeW (session (), m_full.c_str (), FALSE)) return;
       m_initialized = true;
 
       // Deferred: a PDB is only looked for once a frame is in its module
@@ -98,6 +109,7 @@ public:
       if (m.pdb == 1) named.push_back (m.mod.name);
       else if (m.pdb == 0) none.push_back (m.mod.name);
     json j = { { "path", m_path }, { "with_pdb", named } };
+    if (! m_unity.empty ()) j ["unity_path"] = m_unity + " (asked only for UnityPlayer.dll)";
     if (! none.empty ())  j ["without_pdb"] = none;
     if (! m_download)     j ["warning"] = "No symsrv.dll (it comes with the Windows SDK's debuggers): only PDBs already in the cache or "
                                           "folders of the path are used, and nothing is downloaded";
@@ -177,7 +189,10 @@ private:
       s->SizeOfStruct = sizeof (SYMBOL_INFOW);
       s->MaxNameLen   = 64;
       DWORD64 disp = 0;
+      const bool unity = lower (m.mod.name) == "unityplayer.dll" && ! (m_unity = unity_symbol_path (m_path)).empty ();
+      if (unity) SymSetSearchPathW (session (), (m_full + L";" + wide (m_unity)).c_str ());
       SymFromAddrW (session (), at, &disp, s);
+      if (unity) SymSetSearchPathW (session (), m_full.c_str ());
       IMAGEHLP_MODULEW64 info = { sizeof (info) };
       m.pdb = SymGetModuleInfoW64 (session (), m.mod.base, &info) && info.SymType == SymPdb && ! info.PdbUnmatched ? 1 : 0;
     }
@@ -331,6 +346,8 @@ private:
   u64                        m_low = 0, m_high = 0, m_sk = 0;
   DWORD                      m_options     = 0;
   bool                       m_initialized = false, m_symbols = false, m_server = false, m_download = false;
+  wstring                    m_full;   // With server: the symbol path given to dbghelp
+  string                     m_unity;  // With server: Unity's symbol server, once UnityPlayer.dll was looked up
   string                     m_path;
 };
 

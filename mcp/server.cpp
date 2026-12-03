@@ -1239,7 +1239,7 @@ static const std::vector <Tool>& tools (void)
         { "depth",       d (I, "Frames, default 24") },
         { "symbols",     d ({ { "type", "string" }, { "enum", { "special_k", "server" } } },
                             "Default special_k: only Special K's PDB next to it. server: also Windows' and the game's, from _NT_SYMBOL_PATH or "
-                            "Microsoft's symbol server; downloads what is not cached, so the first time can take minutes") },
+                            "Microsoft's symbol server, and UnityPlayer.dll's from Unity's; downloads what is not cached, so the first time can take minutes") },
         { "limit",       d (I, "Stacks, default 30; when sampling per thread, default 5") } }, { }, true, tool_stacks },
 
     { "sk_input", "Which keys, mouse buttons and gamepad buttons are down according to Windows and XInput, and where input goes, next to values "
