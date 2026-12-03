@@ -20,12 +20,13 @@
 #include <d3d10_1.h>
 #include <d3d11.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <sddl.h>
 #include <float.h>
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -829,6 +830,8 @@ static json op_keep (const json&)
   return { { "kept", kept }, { "memory_kept", memory } };
 }
 
+#include "trace.inl"
+
 static json execute (const json& q)
 {
   const std::string op = q.at ("op");
@@ -844,6 +847,7 @@ static json execute (const json& q)
   if (op == "poke")     return op_poke     (q);
   if (op == "unpoke")   return op_unpoke   (q);
   if (op == "notify")   return op_notify   (q);
+  if (op == "trace")    return op_trace    (q);
 
   throw Error { "Unknown operation " + op };
 }
@@ -877,6 +881,8 @@ static void undo_on_disconnect (void)
 
   const json memory = undo_patches ();
   if (! memory.empty ()) audit ("memory undone on disconnect: " + dump (memory));
+
+  if (! g_trace_slots.empty ()) audit ("trace undone on disconnect: " + dump (trace_unpatch ()));
 }
 
 static void undo_guarded (void)
@@ -918,7 +924,10 @@ static void serve (void)
 
     ReleaseSRWLockExclusive (&g_lock);
 
-    audit (request + " -> " + (reply.size () > 600 ? reply.substr (0, 600) + "..." : reply));
+    // Reads that a watch repeats many times a second are only logged when they fail. Never anything that changes something
+    const bool quiet = request.find ("\"op\":\"get\"") != std::string::npos && request.find ("\"quiet\":true") != std::string::npos &&
+                       reply.find   ("\"ok\":true")  != std::string::npos;
+    if (! quiet) audit (request + " -> " + (reply.size () > 600 ? reply.substr (0, 600) + "..." : reply));
 
     DWORD length = (DWORD)reply.size ();
     if (! transfer (true, &length, sizeof (length)) || ! transfer (true, reply.data (), length)) break;

@@ -12,20 +12,58 @@ struct StackModule
   bool                          loaded = false;
   std::vector <RuntimeFunction> functions; // 64-bit only, sorted
   std::map <DWORD, string>      exports;   // rva -> name
+  int                           pdb = -1;  // With symbols from a server: whether it has a PDB, once looked at
 };
 
+// Where symbols come from with symbols: server. Only the dbghelp.dll of the Windows SDK's debuggers can download them
+static string symbol_path (bool* can_download)
+{
+  *can_download = ! g_debuggers.empty () && GetModuleHandleW (L"symsrv.dll") != nullptr;
+
+  wchar_t env [2048] = { };
+  if (GetEnvironmentVariableW (L"_NT_SYMBOL_PATH", env, 2047)) return utf8 (env);
+
+  wchar_t local [MAX_PATH] = { };
+  GetEnvironmentVariableW (L"LOCALAPPDATA", local, MAX_PATH - 1);
+  return "srv*" + utf8 (local) + "\\sk-devtools\\symbols*https://msdl.microsoft.com/download/symbols";
+}
+
 // What is needed to walk and to name stacks. Symbols are only used of Special K, from the PDB next to it: nothing is
-// looked for elsewhere, and nothing is downloaded.
+// looked for elsewhere, and nothing is downloaded. Unless server: then of every module, from the symbol path, which
+// can download them.
 class Walker
 {
 public:
-  Walker (const Reader& r) : m_r (r)
+  Walker (const Reader& r, bool server = false) : m_r (r), m_server (server)
   {
     for (auto& m : r.mods) m_mods.push_back ({ m });
 
     m_options = SymGetOptions ();
-    SymSetOptions (SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_EXACT_SYMBOLS | SYMOPT_FAIL_CRITICAL_ERRORS |
-                   SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_NO_PROMPTS | SYMOPT_DISABLE_SYMSRV_AUTODETECT);
+    SymSetOptions (server ? SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS | SYMOPT_DEFERRED_LOADS |
+                            SYMOPT_IGNORE_NT_SYMPATH
+                          : SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_EXACT_SYMBOLS | SYMOPT_FAIL_CRITICAL_ERRORS |
+                            SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_NO_PROMPTS | SYMOPT_DISABLE_SYMSRV_AUTODETECT);
+
+    if (server)
+    {
+      wstring sk_folder;
+      for (auto& m : r.mods) if (is_special_k (m.path)) sk_folder = folder_of (m.path) + L";";
+      m_path = symbol_path (&m_download);
+      if (! SymInitializeW (session (), (sk_folder + wide (m_path)).c_str (), FALSE)) return;
+      m_initialized = true;
+
+      // Deferred: a PDB is only looked for once a frame is in its module
+      for (auto& m : r.mods)
+      {
+        SymLoadModuleExW (session (), nullptr, m.path.c_str (), nullptr, m.base, (DWORD)m.size, nullptr, 0);
+        if (is_special_k (m.path)) m_sk = m.base;
+      }
+      if (m_sk) // Loads its PDB now, to tell whether it has one
+      {
+        for (auto& m : m_mods) if (m.mod.base == m_sk) m_symbols = has_pdb (m, m_sk + 0x1000);
+      }
+      return;
+    }
 
     // Any number that nothing else in this process uses: the process itself is read by m_r
     for (auto& m : r.mods)
@@ -51,6 +89,20 @@ public:
   Walker (const Walker&) = delete;
 
   bool symbols (void) const { return m_symbols; }
+
+  // With server: what came of it
+  json symbol_report (void) const
+  {
+    json named = json::array (), none = json::array ();
+    for (auto& m : m_mods)
+      if (m.pdb == 1) named.push_back (m.mod.name);
+      else if (m.pdb == 0) none.push_back (m.mod.name);
+    json j = { { "path", m_path }, { "with_pdb", named } };
+    if (! none.empty ())  j ["without_pdb"] = none;
+    if (! m_download)     j ["warning"] = "No symsrv.dll (it comes with the Windows SDK's debuggers): only PDBs already in the cache or "
+                                          "folders of the path are used, and nothing is downloaded";
+    return j;
+  }
 
   // Addresses of the frames, the current one first. The thread is only paused while its registers and stack are copied.
   std::vector <u64> walk (DWORD tid, int depth)
@@ -114,6 +166,23 @@ public:
 
 private:
   HANDLE session (void) const { return (HANDLE)this; }
+
+  // With server: looks up an address in the module once, which loads a deferred module's PDB (and may download it)
+  bool has_pdb (StackModule& m, u64 at)
+  {
+    if (m.pdb < 0)
+    {
+      alignas (SYMBOL_INFOW) BYTE b [sizeof (SYMBOL_INFOW) + 64 * sizeof (wchar_t)] = { };
+      auto s = (SYMBOL_INFOW *)b;
+      s->SizeOfStruct = sizeof (SYMBOL_INFOW);
+      s->MaxNameLen   = 64;
+      DWORD64 disp = 0;
+      SymFromAddrW (session (), at, &disp, s);
+      IMAGEHLP_MODULEW64 info = { sizeof (info) };
+      m.pdb = SymGetModuleInfoW64 (session (), m.mod.base, &info) && info.SymType == SymPdb && ! info.PdbUnmatched ? 1 : 0;
+    }
+    return m.pdb == 1;
+  }
 
   StackModule* module_of (u64 address)
   {
@@ -186,7 +255,9 @@ private:
 
     const string place = m_r.text (address);
 
-    if (m_symbols && m->mod.base == m_sk)
+    if (m_server) has_pdb (*m, at);
+
+    if (m_server ? m->pdb == 1 : m_symbols && m->mod.base == m_sk)
     {
       alignas (SYMBOL_INFOW) BYTE buf [sizeof (SYMBOL_INFOW) + 512 * sizeof (wchar_t)] = { };
       auto s = (SYMBOL_INFOW *)buf;
@@ -209,9 +280,9 @@ private:
     if (e != m->exports.begin ())
     {
       --e;
-      // Only if it is that function, and not merely the last one that has a name
+      // Only if it is that function, and not merely the last one that has a name. Small functions have no unwind data
       const RuntimeFunction* f = function_at (*m, rva);
-      if (f ? f->begin == e->first : ! m_r.x64 && rva - e->first < 0x80)
+      if (rva == e->first || (f ? f->begin == e->first : ! m_r.x64 && rva - e->first < 0x80))
         return m->mod.name + "!" + e->second + "+" + hex_text (address - m->mod.base - e->first);
     }
 
@@ -239,7 +310,7 @@ private:
   static PVOID CALLBACK function_table (HANDLE, DWORD64 at)
   {
     Walker& w = *s_this;
-    if (! w.m_r.x64) return w.m_symbols ? SymFunctionTableAccess64 (w.session (), at) : nullptr;
+    if (! w.m_r.x64) return w.m_symbols || w.m_server ? SymFunctionTableAccess64 (w.session (), at) : nullptr;
 
     StackModule* m = w.module_of (at);
     return m ? (PVOID)w.function_at (*m, (DWORD)(at - m->mod.base)) : nullptr;
@@ -259,7 +330,8 @@ private:
   std::vector <BYTE>         m_stack;
   u64                        m_low = 0, m_high = 0, m_sk = 0;
   DWORD                      m_options     = 0;
-  bool                       m_initialized = false, m_symbols = false;
+  bool                       m_initialized = false, m_symbols = false, m_server = false, m_download = false;
+  string                     m_path;
 };
 
 // ---- Stacks: the tool ---------------------------------------------------------------
@@ -387,7 +459,10 @@ static json tool_stacks (const json& a)
                       { return x.window != y.window ? x.window : x.cpu > y.cpu; });
   }
 
-  Walker walker (r);
+  const string symbols = a.value ("symbols", "special_k");
+  if (symbols != "special_k" && symbols != "server") throw Error { "symbols must be special_k or server" };
+
+  Walker walker (r, symbols == "server");
   json   out;
 
   auto about = [&](const ThreadInfo& t)
@@ -523,7 +598,8 @@ static json tool_stacks (const json& a)
             { "note", "Samples count time, also while waiting. Use cpu_percent to tell working from waiting" } };
   }
 
-  if (! walker.symbols ()) out ["symbols"] = "No matching PDB next to Special K: its functions have no names";
+  if (symbols == "server")     out ["symbols"] = walker.symbol_report ();
+  else if (! walker.symbols ()) out ["symbols"] = "No matching PDB next to Special K: its functions have no names";
   if (! r.x64)             out ["warning"] = "32-bit stacks can be incomplete, or have frames that are not real. Who waits for whom is mostly unknown: no deadlock shown does not mean that there is none";
   return out;
 }

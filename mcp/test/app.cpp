@@ -1,6 +1,7 @@
 // A small D3D11 "game" for test.py and memory.ps1. Runs until closed, or for ten minutes.
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_4.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -71,8 +72,106 @@ static DWORD WINAPI deadlock (void* p)
   return 0;
 }
 
+// For sk_hooks: a hook of the game's own on a function of Windows, through a relay outside any module, and one in its import table
+static BOOL WINAPI my_beep          (UINT) { return TRUE; }
+static int  WINAPI my_keyboard_type (int)  { return 4; }
+
+// A short jump, as hooks put at the start of a function: 5 bytes, to a relay within 2 GB
+static void put_jump (BYTE* at, const void* to)
+{
+  const int rel = (int)((const BYTE *)to - (at + 5));
+  at [0] = 0xE9;
+  memcpy (at + 1, &rel, 4);
+}
+
+// The relay, which can reach anywhere
+static void put_far_jump (BYTE* at, const void* to)
+{
+#ifdef _WIN64
+  at [0] = 0xFF; at [1] = 0x25; memset (at + 2, 0, 4); memcpy (at + 6, &to, 8); // jmp [rip+0]
+#else
+  put_jump (at, to);
+#endif
+}
+
+static BYTE* alloc_near (const BYTE* near_to)
+{
+#ifdef _WIN64
+  for (uintptr_t a = ((uintptr_t)near_to & ~(uintptr_t)0xFFFF) - 0x10000; a > (uintptr_t)near_to - 0x70000000; a -= 0x10000)
+    if (void* p = VirtualAlloc ((void *)a, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) return (BYTE *)p;
+  return nullptr;
+#else
+  (void)near_to;
+  return (BYTE *)VirtualAlloc (nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#endif
+}
+
+static void** import_slot (const char* name)
+{
+  BYTE* base = (BYTE *)GetModuleHandleW (nullptr);
+  auto  nt   = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+  auto& dir  = nt->OptionalHeader.DataDirectory [IMAGE_DIRECTORY_ENTRY_IMPORT];
+  for (auto d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); d->Name; ++d)
+  {
+    auto names = (IMAGE_THUNK_DATA *)(base + d->OriginalFirstThunk);
+    auto slots = (IMAGE_THUNK_DATA *)(base + d->FirstThunk);
+    for (; d->OriginalFirstThunk && names->u1.AddressOfData; ++names, ++slots)
+      if (! IMAGE_SNAP_BY_ORDINAL (names->u1.Ordinal) && strcmp ((const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name, name) == 0)
+        return (void **)&slots->u1.Function;
+  }
+  return nullptr;
+}
+
+static void plant_hooks (void)
+{
+  BYTE* target = (BYTE *)GetProcAddress (GetModuleHandleW (L"user32"), "MessageBeep");
+  BYTE* relay  = target ? alloc_near (target) : nullptr;
+  DWORD old;
+  if (relay && VirtualProtect (target, 5, PAGE_EXECUTE_READWRITE, &old))
+  {
+    put_far_jump (relay, (const void *)&my_beep);
+    put_jump (target, relay);
+    VirtualProtect (target, 5, old, &old);
+    FlushInstructionCache (GetCurrentProcess (), target, 5);
+  }
+  if (void** slot = import_slot ("GetKeyboardType"))
+    if (VirtualProtect (slot, sizeof (void *), PAGE_READWRITE, &old))
+    {
+      *slot = (void *)&my_keyboard_type;
+      VirtualProtect (slot, sizeof (void *), old, &old);
+    }
+}
+
+// For sk_modules and sk_timeline: a thread that holds Windows' loader lock for a while
+static DWORD WINAPI hold_loader_lock (void*)
+{
+  SetThreadDescription (GetCurrentThread (), L"test loader lock");
+  using Lock   = LONG (NTAPI *)(ULONG, ULONG *, ULONG_PTR *);
+  using Unlock = LONG (NTAPI *)(ULONG, ULONG_PTR);
+  HMODULE   nt     = GetModuleHandleW (L"ntdll");
+  auto      lock   = (Lock)  GetProcAddress (nt, "LdrLockLoaderLock");
+  auto      unlock = (Unlock)GetProcAddress (nt, "LdrUnlockLoaderLock");
+  ULONG_PTR cookie = 0;
+  if (lock && unlock && lock (0, nullptr, &cookie) >= 0) { Sleep (3000); unlock (0, cookie); }
+  return 0;
+}
+
+static IDXGISwapChain* g_chain; // For calls that sk_trace should see
+
 static LRESULT CALLBACK proc (HWND h, UINT m, WPARAM w, LPARAM l)
 {
+  if (m == WM_APP + 10 && g_chain) { g_chain->ResizeBuffers (0, (UINT)w, (UINT)l, DXGI_FORMAT_UNKNOWN, 0); return 0; }
+  if (m == WM_APP + 11 && g_chain) // One that works, and one that fails: the swap chain is not waitable
+  {
+    IDXGISwapChain3* c3 = nullptr;
+    if (SUCCEEDED (g_chain->QueryInterface (IID_PPV_ARGS (&c3))) && c3)
+    {
+      c3->SetColorSpace1 (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+      c3->SetMaximumFrameLatency (2);
+      c3->Release ();
+    }
+    return 0;
+  }
   if (m == WM_APP + 1) { g_state = (int)w; return 0; }
   if (m == WM_APP + 2) { Sleep ((DWORD)w); return 0; } // Hung
   if (m == WM_APP + 5) { SetTimer (h, 1, 600, nullptr); return 0; }           // One slow frame, a little later
@@ -92,6 +191,9 @@ static LRESULT CALLBACK proc (HWND h, UINT m, WPARAM w, LPARAM l)
     for (int n = 0; n < 2; ++n) CreateThread (nullptr, 0, deadlock, (void *)(INT_PTR)n, 0, nullptr);
     return 0;
   }
+  if (m == WM_APP + 7) { plant_hooks (); return 0; }
+  if (m == WM_APP + 8) { LoadLibraryA ("msimg32.dll"); return 0; }
+  if (m == WM_APP + 9) { CreateThread (nullptr, 0, hold_loader_lock, nullptr, 0, nullptr); return 0; }
   if (m == WM_DESTROY) PostQuitMessage (0);
   return DefWindowProcW (h, m, w, l);
 }
@@ -128,6 +230,7 @@ int WINAPI wWinMain (HINSTANCE instance, HINSTANCE, LPWSTR line, int)
   if (FAILED (D3D11CreateDeviceAndSwapChain (nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
                                              &d, &chain, &device, nullptr, &context)) || ! chain)
     return 2;
+  g_chain = chain;
 
   for (const ULONGLONG end = GetTickCount64 () + 600000; GetTickCount64 () < end;)
   {
@@ -154,7 +257,7 @@ int WINAPI wWinMain (HINSTANCE instance, HINSTANCE, LPWSTR line, int)
 
     // The compiler must not know better than to read it
     g_counter += 1 + (state_is (3) & 1) + (state_twice (2) & 1) + (int)(read_big () & 1);
-    if (g_counter == 0x7FFFFFF0) g_counter = never_called (3);
+    if (g_counter == 0x7FFFFFF0) g_counter = never_called (3) + GetKeyboardType (0) + MessageBeep (0);
 #ifdef OTHER_BUILD
     g_counter += more_code (5) & 1;
 #endif

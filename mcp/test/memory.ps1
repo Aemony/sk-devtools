@@ -90,6 +90,7 @@ function Invoke-Tool([string] $name, [hashtable] $arguments = @{}) {
   $r = ($t.Result | ConvertFrom-Json).result
   $v = $r.content[0].text | ConvertFrom-Json
   $v | Add-Member -NotePropertyName failed -NotePropertyValue ([bool]$r.isError) -Force
+  if ($r.content.Count -gt 1) { $v | Add-Member -NotePropertyName image -NotePropertyValue $r.content[1] -Force }
   $v
 }
 
@@ -109,6 +110,55 @@ $r = Invoke-Tool sk_code @{ action = 'refs'; at = $state };               Check 
 $r = Invoke-Tool sk_signature @{ at = $state };                           Check 'observe cannot make signatures' $r.failed $r
 $r = Invoke-Tool sk_stacks;                                               Check 'observe cannot read stacks' $r.failed $r
 $r = Invoke-Tool sk_input;                                                Check 'observe cannot read input' $r.failed $r
+$r = Invoke-Tool sk_modules;                                              Check 'observe cannot read the loader' $r.failed $r
+$r = Invoke-Tool sk_timeline;                                             Check 'observe cannot read the timeline' $r.failed $r
+$r = Invoke-Tool sk_hooks;                                                Check 'observe cannot look for hooks' $r.failed $r
+$r = Invoke-Tool sk_dump;                                                 Check 'observe cannot write dumps' $r.failed $r
+$r = Invoke-Tool sk_trace;                                                Check 'observe cannot trace' ($r.failed -and $r.error -match 'full') $r
+
+# Screenshot: the app clears to 0.1, 0.2, 0.4
+$r = Invoke-Tool sk_screenshot @{ max_width = 400 }
+Check 'screenshot' (-not $r.failed -and $r.width -ge 700 -and $r.height -ge 500 -and $r.picture.width -eq 400 -and $r.image.mimeType -eq 'image/png') $r
+if ($r.image) {
+  Add-Type -AssemblyName System.Drawing
+  $bmp = [Drawing.Bitmap]::new([IO.MemoryStream]::new([Convert]::FromBase64String($r.image.data)))
+  $px = $bmp.GetPixel([int]($bmp.Width / 2), [int]($bmp.Height * 3 / 4)); $bmp.Dispose()
+  if ($r.warning) { Write-Output "      not checked, covered: $($r.warning)" }
+  else {
+    $same = [Math]::Abs($px.R - 26) -le 8 -and [Math]::Abs($px.G - 51) -le 8 -and [Math]::Abs($px.B - 102) -le 8
+    Check 'the colour the app clears to' $same "$px"
+    if (-not $same) { [IO.File]::WriteAllBytes((Join-Path $Work 'screenshot.png'), [Convert]::FromBase64String($r.image.data)) }
+  }
+  if ($r.display.capture_format -match 'FLOAT') { Check 'light in nits' ($r.light.max_nits -gt 0 -and $r.light.average_nits -gt 0 -and $null -ne $r.display.sdr_white_nits) $r.light }
+  Write-Output "      $($r.display | ConvertTo-Json -Compress) $($r.light | ConvertTo-Json -Compress)"
+}
+$r = Invoke-Tool sk_screenshot @{ area = 'window'; save = $true; brightness = 'peak' }
+Check 'saved at full size' (-not $r.failed -and ($r.files.Count -ge 1) -and -not @($r.files | Where-Object { -not (Test-Path -LiteralPath $_) })) $r
+foreach ($f in $r.files) { Remove-Item -LiteralPath $f }
+$r = Invoke-Tool sk_screenshot @{ area = 'desktop' };                     Check 'unknown area' $r.failed $r
+$r = Invoke-Tool sk_watch @{ items = @($state) };                         Check 'observe cannot watch memory' $r.failed $r
+
+# Config: only files, so observe is enough. SK reads them only at start, so these two change nothing in the game
+$custom = Join-Path $Work 'custom_dxgi.ini'; $otherIni = Join-Path $Work 'other.ini'
+Set-Content -LiteralPath $custom -Value "[Render.FrameRate]`r`nTargetFPS=77" -Encoding utf8
+Set-Content -LiteralPath $otherIni -Value "[Render.FrameRate]`r`nTargetFPS=12`r`n[Fake.Section]`r`nX=1" -Encoding unicode
+$r = Invoke-Tool sk_config
+$game = @($r.files | Where-Object { $_.role -eq 'game' })
+Check 'config files' ($game.Count -eq 1 -and $game[0].exists -and $game[0].keys -gt 20 -and $game[0].path -match 'dxgi\.ini$' -and $r.files.Count -eq 8) $r.files
+Check 'what custom overrides' (@($r.overridden | Where-Object { $_.key -eq 'TargetFPS' -and $_.from -eq 'custom' -and $_.in_effect -eq '77' }).Count -eq 1) $r.overridden
+$r = Invoke-Tool sk_config @{ filter = 'FrameRate/TargetFPS' }
+Check 'a key in each file' ($r.values.Count -eq 1 -and $null -ne $r.values[0].game -and $r.values[0].custom -eq '77' -and $r.values[0].from -eq 'custom') $r
+$r = Invoke-Tool sk_config @{ compare = $otherIni }
+Check 'compare with another INI' (@($r.compare.different | Where-Object { $_.key -eq 'TargetFPS' -and $_.other -eq '12' -and $_.game -eq '77' }).Count -eq 1 -and ($r.compare.only_in_other -contains 'Fake.Section/X=1')) $r.compare
+$r = Invoke-Tool sk_config @{ compare = $PSCommandPath };                 Check 'compares only INIs' $r.failed $r
+Remove-Item -LiteralPath $custom, $otherIni
+
+# Console variables need only observe too
+$r = Invoke-Tool sk_watch @{ variables = @('TargetFPS'); seconds = 10 };  Check 'watch a console variable' (-not $r.failed -and $r.variables -eq 1) $r
+Start-Sleep -Milliseconds 500
+$r = Invoke-Tool sk_watch @{ action = 'stop' }
+Check 'its value' ($r.variable_samples -gt 3 -and $r.items[0].item -eq 'TargetFPS' -and $r.items[0].now -is [ValueType] -and $null -eq $r.variables_stopped) $r
+$r = Invoke-Tool sk_watch @{ variables = @('NoSuchVariable') };           Check 'unknown variable' $r.failed $r
 $r = Invoke-Tool sk_notify @{ text = 'Hello'; seconds = 10 }
 if ($canNotify) { Check 'observe can notify' ($r.result -eq 'shown') $r }
 else            { Check 'says that this Special K cannot notify' ($r.failed -and $r.error -match 'does not export') $r }
@@ -259,7 +309,7 @@ $r = Invoke-Tool sk_watch @{ action = 'stop'; summary = $true };           Check
 $r = Invoke-Tool sk_watch @{ items = @($state); keys = @{ 'A' = 'x' } };   Check 'watch refuses ordinary keys' $r.failed $r
 
 # Stacks
-$r = Invoke-Tool sk_stacks
+$r = Invoke-Tool sk_stacks @{ depth = 40 }
 Check 'stacks' (-not $r.failed -and $r.total_threads -gt 3 -and $r.stacks.Count -gt 1) $r
 $main = @($r.stacks | Where-Object { $_.threads | Where-Object { $_.window } })
 Check 'thread of the window' ($main.Count -eq 1 -and ($main[0].frames -join ' ') -match '\bexe\+') $main
@@ -296,6 +346,93 @@ $r = Invoke-Tool sk_stacks
 $main = @($r.stacks | Where-Object { $_.threads | Where-Object { $_.window } })
 Check 'hung window thread' (($main[0].frames -join ' ') -match 'Sleep|Delay' -and ($main[0].frames -join ' ') -match 'exe\+') $main
 Start-Sleep -Seconds 5
+
+# Symbols of every module, from the symbol path
+$r = Invoke-Tool sk_stacks @{ symbols = 'server'; depth = 40 }
+if ($r.symbols.warning) { Check 'says that it cannot download' ($r.symbols.warning -match 'symsrv') $r.symbols }
+else {
+  Check 'symbols of Windows' (($r.symbols.with_pdb -join ' ') -match 'ntdll') $r.symbols
+  $nt = @($r.stacks.frames | Where-Object { $_ -match '^ntdll\.dll' })
+  Check 'named from the PDB' ($nt.Count -gt 0 -and -not ($nt | Where-Object { $_ -notmatch '^ntdll\.dll!\w' })) $nt
+}
+$r = Invoke-Tool sk_stacks @{ symbols = 'elsewhere' };                    Check 'unknown symbols' $r.failed $r
+
+# Dumps
+$r = Invoke-Tool sk_dump @{ comment = 'memory.ps1' }
+Check 'dump' (-not $r.failed -and (Test-Path -LiteralPath $r.file) -and $r.mb -gt 0 -and $r.warning) $r
+if (-not $x64) {
+  Check 'dump has the 32-bit stacks' ($r.stacks_32bit -ge $main[0].threads.Count -and (Test-Path -LiteralPath $r.x86_script)) $r
+  if ((Get-Command cdb -ErrorAction SilentlyContinue) -and $r.x86_script) {
+    $cf = Join-Path $Work 'x86-q.txt'
+    [IO.File]::WriteAllText($cf, [IO.File]::ReadAllText($r.x86_script) + "q`n")
+    $k = (cdb -z $r.file -cf $cf 2>&1 | Out-String)
+    Check 'cdb walks the 32-bit stacks' ($k -match "(?i)$([regex]::Escape([IO.Path]::GetFileNameWithoutExtension($exe)))(!|\+0x)") ($k.Substring([Math]::Max(0, $k.Length - 3000)))
+  }
+  Remove-Item -LiteralPath $r.x86_script -ErrorAction SilentlyContinue
+}
+$small = 0
+if (-not $r.failed) {
+  $f = [IO.File]::OpenRead($r.file); $b = New-Object byte[] 4; [void]$f.Read($b, 0, 4); $f.Close()
+  Check 'a minidump' ([Text.Encoding]::ASCII.GetString($b) -eq 'MDMP')
+  $small = (Get-Item -LiteralPath $r.file).Length; Remove-Item -LiteralPath $r.file
+}
+$r = Invoke-Tool sk_dump @{ threads = @("$($main[0].threads[0].thread)") }; Check 'dump of one thread' ($r.threads.Count -eq 1 -and (Get-Item -LiteralPath $r.file).Length -lt $small) $r
+if (-not $r.failed) { Remove-Item -LiteralPath $r.file }
+$r = Invoke-Tool sk_dump @{ kind = 'full' };                              Check 'full dump' (-not $r.failed -and (Get-Item -LiteralPath $r.file).Length -gt $small * 2) $r
+if (-not $r.failed) { Remove-Item -LiteralPath $r.file }
+$r = Invoke-Tool sk_dump @{ kind = 'everything' };                        Check 'unknown kind of dump' $r.failed $r
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after dumps' ($r.frames -gt 2) $r
+
+# Modules
+$r = Invoke-Tool sk_modules
+Check 'modules' (-not $r.failed -and $r.total -gt 10 -and $r.modules[0].name -eq $exe -and $r.modules[0].n -eq 1) $r
+$sk = @($r.modules | Where-Object { $_.kind -eq 'Special K' })
+Check 'Special K among them' ($sk.Count -eq 1 -and $sk[0].name -eq 'dxgi.dll' -and $sk[0].path) $sk
+$d3d = @($r.modules | Where-Object { $_.name -eq 'd3d11.dll' })
+Check 'when and why' ($d3d.Count -eq 1 -and $d3d[0].ms -gt 0 -and $d3d[0].reason) $d3d
+Check 'no loader lock held' ($null -eq $r.loader_lock -and $null -eq $r.not_ready) $r
+$before = ($r.modules | Measure-Object ms -Maximum).Maximum
+[void][SkTest]::PostMessageW($hwnd, 0x8008, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 500
+$r = Invoke-Tool sk_modules @{ filter = 'msimg32' }
+Check 'a dynamic load' ($r.modules.Count -eq 1 -and $r.modules[0].reason -eq 'dynamic' -and $r.modules[0].ms -ge $before -and $r.modules[0].n -eq $r.total) $r
+$r = Invoke-Tool sk_modules @{ windows = $false };                        Check 'without Windows' (-not ($r.modules | Where-Object { $_.name -eq 'kernel32.dll' }) -and ($r.modules | Where-Object { $_.name -eq $exe })) $r
+[void][SkTest]::PostMessageW($hwnd, 0x8009, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 500
+$r = Invoke-Tool sk_modules @{ limit = 1 };                               Check 'who holds the loader lock' ($r.loader_lock.name -eq 'test loader lock' -and $r.not_shown -gt 0) $r
+
+# Timeline
+$r = Invoke-Tool sk_timeline @{ limit = 5000 }
+Check 'timeline' (-not $r.failed -and $r.events.Count -gt 20) $r
+Check 'timeline knows the loader lock too' ($r.now.loader_lock.name -eq 'test loader lock') $r.now
+$ordered = $true; for ($i = 1; $i -lt $r.events.Count; $i++) { if ($r.events[$i].ms -lt $r.events[$i - 1].ms) { $ordered = $false } }
+Check 'in order of time' $ordered
+$lock = @($r.events | Where-Object { $_.kind -eq 'thread' -and $_.text -match 'test lock 0' })
+Check 'threads, and where they start' ($lock.Count -eq 1 -and $lock[0].text -match 'starts in exe\+') $lock
+$logs = @($r.events | Where-Object { $_.kind -eq 'log' })
+Check "Special K's log on the same clock" ($logs.Count -gt 5 -and $logs[0].ms -ge -5000 -and $logs[-1].ms -le $r.now.ms) ($r.notes)
+Check 'modules on the same clock' (@($r.events | Where-Object { $_.kind -eq 'module' -and $_.text -match '^msimg32.dll \(dynamic' }).Count -eq 1)
+Check 'gaps' ($r.longest_gaps.Count -ge 1 -and $r.longest_gaps[0].ms -ge 100) $r.longest_gaps
+$r = Invoke-Tool sk_timeline @{ kinds = @('thread'); filter = 'test lock' }; Check 'kinds and filter' ($r.events.Count -eq 2 -and -not ($r.events | Where-Object { $_.kind -ne 'thread' })) $r
+$r = Invoke-Tool sk_timeline @{ from_ms = 1e9 };                          Check 'nothing after the end' ($r.events.Count -eq 0) $r
+$r = Invoke-Tool sk_timeline @{ kinds = @('nope') };                      Check 'unknown kind' $r.failed $r
+Start-Sleep -Seconds 3
+$r = Invoke-Tool sk_timeline @{ limit = 1 };                              Check 'loader lock released' ($null -eq $r.now.loader_lock -and $r.more_from_ms) $r.now
+
+# Hooks
+$r = Invoke-Tool sk_hooks
+Check 'hooks' (-not $r.failed -and $r.checked.Count -ge 5 -and -not ($r.checked | Where-Object { $_.error })) $r.checked
+$mine = @($r.hooks | Where-Object { $_.owner_kind -eq 'Special K' })
+Check "Special K's hooks" ($mine.Count -ge 1 -and $mine[0].owner -eq 'dxgi.dll') $r.by_owner
+Check 'nothing but jumps' (-not ($r.hooks | Where-Object { $_.kind -ne 'jump' })) ($r.hooks | Where-Object { $_.kind -ne 'jump' })
+Check 'not yet hooked by the game' (-not ($r.hooks + $r.import_hooks | Where-Object { $_.owner_kind -eq 'the game' })) $r
+[void][SkTest]::PostMessageW($hwnd, 0x8007, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 400
+$r = Invoke-Tool sk_hooks @{ owner = 'the game' }
+$beep = @($r.hooks | Where-Object { $_.at -match 'MessageBeep' })
+Check 'a hook of the game, through a relay' ($beep.Count -eq 1 -and $beep[0].owner -eq $exe -and $beep[0].to.Count -eq 2 -and $beep[0].to[1] -match '^exe\+') $r
+$iat = @($r.import_hooks | Where-Object { $_.imports -match 'GetKeyboardType' })
+Check 'a hook in the import table' ($iat.Count -eq 1 -and $iat[0].in -eq $exe -and $iat[0].points_to -match '^exe\+') $r.import_hooks
+Check 'owner filter' (-not ($r.hooks + $r.import_hooks | Where-Object { $_.owner_kind -ne 'the game' })) $r
+$r = Invoke-Tool sk_hooks @{ modules = @('user32.dll'); imports = $false }; Check 'chosen modules' ($r.checked.Count -eq 1 -and $r.import_hooks.Count -eq 0 -and ($r.hooks | Where-Object { $_.at -match 'MessageBeep' })) $r
+$r = Invoke-Tool sk_hooks @{ modules = @('nothere.dll') };                Check 'unknown module' $r.failed $r
 
 # Input
 $r = Invoke-Tool sk_input @{ items = @("${state}:u32", "exe+$($rva.counter):u32"); seconds = .5 }
@@ -372,6 +509,41 @@ $r = Invoke-Tool sk_write @{ writes = @(@{ at = $state; value = '1'; typ = 'u8' 
 $r = Invoke-Tool sk_snapshot;                                             Check 'listed as changes' ($r.memory_changes.Count -eq 2) $r.memory_changes
 $r = Invoke-Tool sk_restore;                                              Check 'restore' (@($r.memory_restored | Where-Object { $_.result -eq 'restored' }).Count -eq 2) $r
 Check 'restored' ((Read-One "${state}:u32").value -eq 5 -and (Read-One "exe+$($rva.real):f32").value -eq 1.5)
+
+# A console variable that changes, with memory at the same time
+$r = Invoke-Tool sk_watch @{ items = @("${state}:u32"); variables = @('TargetFPS'); seconds = 20; triggers = @(@{ item = 'TargetFPS'; equals = 33; text = 'The limit is 33' }) }
+Check 'watch memory and a variable' (-not $r.failed -and $r.watching -eq 1 -and $r.variables -eq 1) $r
+Start-Sleep -Milliseconds 300
+$r = Invoke-Tool sk_set @{ name = 'TargetFPS'; value = '33' };            Check 'set the limit' (-not $r.failed) $r
+Set-State 7; Start-Sleep -Milliseconds 300
+$r = Invoke-Tool sk_watch @{ action = 'stop'; summary = $true }
+$v = @($r.items | Where-Object { $_.item -eq 'TargetFPS' })
+Check 'variable change seen' ($v.Count -eq 1 -and $v[0].changes -eq 1 -and $v[0].now -eq 33 -and $r.notifications -eq 1 -and $r.items[0].now -eq 7) $r
+$r = Invoke-Tool sk_restore;                                              Check 'limit put back' (-not $r.failed) $r
+
+# Trace of the swap chain
+$r = Invoke-Tool sk_trace @{ seconds = 30 }
+Check 'trace' (-not $r.failed -and ($r.patched -contains 'Present') -and ($r.patched -contains 'ResizeBuffers') -and ($r.patched -contains 'SetColorSpace1')) $r
+Start-Sleep -Milliseconds 500
+[void][SkTest]::PostMessageW($hwnd, 0x800A, [IntPtr]640, [IntPtr]480); Start-Sleep -Milliseconds 300
+[void][SkTest]::PostMessageW($hwnd, 0x800B, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 300
+$r = Invoke-Tool sk_trace @{ action = 'read' }
+$rb = @($r.events | Where-Object { $_.call -eq 'ResizeBuffers' -and $_.args.width -eq 640 -and $_.args.height -eq 480 })
+Check 'ResizeBuffers with its arguments' ($rb.Count -ge 1 -and $rb[0].result -eq 'S_OK' -and $rb[0].caller -and $rb[0].thread) $r
+$cs = @($r.events | Where-Object { $_.call -eq 'SetColorSpace1' -and $_.args.color_space -match 'sRGB' })
+Check 'SetColorSpace1' ($cs.Count -ge 1) $r.events
+$ml = @($r.events | Where-Object { $_.call -eq 'SetMaximumFrameLatency' })
+Check 'a call that fails' ($ml.Count -ge 1 -and $ml[0].result -ne 'S_OK') $ml
+$p = @($r.counts | Where-Object { $_.call -match '^Present sync=0 ' }) # Special K may add flags, e.g. ALLOW_TEARING
+Check 'Present counted by flags' ($p.Count -eq 1 -and $p[0].count -gt 10 -and $p[0].results.S_OK -gt 0) $r.counts
+Write-Output "      callers: $(@($r.events | ForEach-Object { "$($_.call) <- $($_.caller)" }) -join '; ')"
+$r = Invoke-Tool sk_trace @{ action = 'stop' };                           Check 'trace stopped' (-not $r.failed -and $r.patched.Count -eq 0 -and $null -eq $r.left_in_place) $r
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after the trace' ($r.frames -gt 2) $r
+[void][SkTest]::PostMessageW($hwnd, 0x800A, [IntPtr]800, [IntPtr]600)
+[void](Invoke-Tool sk_trace @{ seconds = 5 })
+[void](Invoke-Tool sk_detach)
+[void](Invoke-Tool sk_attach @{ game = $exe; level = 'full' })
+$r = Invoke-Tool sk_trace @{ action = 'read' };                           Check 'detach ends the trace' (-not $r.failed -and $r.patched.Count -eq 0 -and -not $r.recording) $r
 
 # Code, which is not writable
 $before = (Read-One "exe+$($rva.unused):u8:4").values -join ','

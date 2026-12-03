@@ -115,7 +115,7 @@ check('unknown version gets a known one', s.ask('initialize', protocolVersion='1
 s.raw('{"jsonrpc":"2.0","method":"notifications/initialized"}')
 check('ping, and no reply to the notification', s.ask('ping')['result'] == {})
 tools = s.ask('tools/list')['result']['tools']
-check('tools have object schemas', len(tools) == 10 and all(t['inputSchema']['type'] == 'object' for t in tools), tools)
+check('tools have object schemas', len(tools) == 27 and all(t['inputSchema']['type'] == 'object' for t in tools), tools)
 s.raw('nonsense')
 check('bad JSON', json.loads(s.q.get(timeout=5))['error']['code'] == -32700)
 s.raw('[1]')

@@ -70,6 +70,9 @@ Double and Byte exist in the enum but cannot be created.
   executing (the lock is commented out). Render-related commands issued from another thread may
   race. SK itself uses a queue, `SK_DeferCommand`, for commands that would deadlock the render
   thread; it is not exported.
+- **Which file wins.** `sk_config` shows SK's INI files on disk: the game's, `custom_` next to it and `Global\master_`, both of which
+  override it, and the global ones. `filter` with a key, e.g. `FrameRate/TargetFPS`, gives its value in each and which is in effect.
+  These are files, not live values: compare with `sk_get`.
 - **Boot-time settings** (`RenderHooks.*`, probably `BufferCount`, `UseFlipDiscard` and similar)
   are read when hooks or swap chains are created. Changing them live mostly affects the next launch.
 

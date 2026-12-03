@@ -22,13 +22,14 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 - Only the user running the game can open it, not over the network, and not from a lower integrity level than the game's.
 - Requests run one at a time on the bridge's own thread, as SK's console does not lock; see "Threads" in
   [console.md](console.md).
-- Every request and the start of its reply are written to `sk-bridge.log` in SK's config folder. Delete it when you like.
+- Every request and the start of its reply are written to `sk-bridge.log` in SK's config folder, apart from quiet `get`s that succeed.
+  Delete it when you like.
 - `sk-bridge.journal.json` there holds the old values of changed settings; it is written before each change.
 
 | `op` | Arguments | |
 |---|---|---|
 | `hello` | | Protocol version, process, SK DLL, config folder, window, changes |
-| `get` | `names` | Types and exact values |
+| `get` | `names`, `quiet` | Types and exact values. With `quiet` true, a successful `get` is left out of `sk-bridge.log` (for repeated reads) |
 | `set` | `name`, `value` | Changes a variable. Refuses text that SK would turn into 0, and text values over 31 characters |
 | `run` | `line` | Runs a command; refuses variables |
 | `frames` | `ms`, `times` | Frames drawn over a time; with `times` also how long they took |
@@ -38,6 +39,7 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 | `poke` | `writes`: `address`, `bytes` (both hex) | Writes to the game's memory, after checking that all of it can be read. Keeps the old bytes |
 | `unpoke` | | Puts all of it back |
 | `notify` | `id`, `type` (0 success, 1 warning, 2 error, 3 info), `title`, `text`, `ms` | Shows a notification, if this Special K can |
+| `trace` | `action` (`start`, `read`, `stop`), `seconds`, `from`, `limit` | Replaces entries of the method tables of SK's swap chain and its factory, and records calls; see [diagnose.md](diagnose.md#trace). Put back on `stop` and on disconnect |
 
 The bridge does not check permission levels; sk-mcp does. Memory is put back when the client disconnects, unless something else has
 changed it since. It is not in the journal file, as it ends with the process.

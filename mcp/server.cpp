@@ -14,9 +14,14 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <dxgi1_6.h>
+#include <d3d11.h>
+#include <dwmapi.h>
+#include <wincodec.h>
 #include <dbgeng.h>
 #include <dbghelp.h>
 #include <wct.h>
+#include <shlobj.h>
+#include <share.h>
 #include <timeapi.h>
 #include <fcntl.h>
 #include <io.h>
@@ -33,9 +38,15 @@
 #include <vector>
 
 #pragma comment(lib, "advapi32")
-#pragma comment(lib, "dbghelp")
+#pragma comment(lib, "dbghelp") // Delay-loaded: see choose_debuggers
+#pragma comment(lib, "delayimp")
 #pragma comment(lib, "dxgi")
+#pragma comment(lib, "d3d11")
+#pragma comment(lib, "dwmapi")
+#pragma comment(lib, "windowscodecs")
+#pragma comment(lib, "ole32")
 #pragma comment(lib, "psapi")
+#pragma comment(lib, "shell32")
 #pragma comment(lib, "user32")
 #pragma comment(lib, "version")
 #pragma comment(lib, "winmm")
@@ -44,7 +55,7 @@ using json = nlohmann::json;
 using std::string;
 using std::wstring;
 
-static const char* VERSION  = "0.4.0"; // Same as .claude-plugin/plugin.json
+static const char* VERSION  = "0.7.0"; // Same as .claude-plugin/plugin.json
 static const int   PROTOCOL = 2;       // Must match bridge/bridge.cpp
 
 struct Error { string text; };
@@ -1071,8 +1082,35 @@ static json tool_log (const json& a)
   return { { "file", utf8 (path) }, { "matching_lines", total }, { "shown", found.size () }, { "from_the_end", total > lines }, { "text", out } };
 }
 
+// dbghelp.dll is delay-loaded (build.cmd), so that the one of the Windows SDK's debuggers can be used when it is there:
+// only that one, with its symsrv.dll, can download symbols. dbgeng.dll then comes from there too, so that the two match.
+static wstring g_debuggers; // That folder, or empty for System32's
+
+static void choose_debuggers (void)
+{
+  HKEY k;
+  if (RegOpenKeyExW (HKEY_LOCAL_MACHINE, LR"(SOFTWARE\Microsoft\Windows Kits\Installed Roots)", 0, KEY_READ | KEY_WOW64_32KEY, &k) != ERROR_SUCCESS) return;
+  wchar_t root [MAX_PATH] = { };
+  DWORD   size = sizeof (root) - sizeof (wchar_t);
+  const bool found = RegQueryValueExW (k, L"KitsRoot10", nullptr, nullptr, (BYTE *)root, &size) == ERROR_SUCCESS;
+  RegCloseKey (k);
+  if (! found) return;
+
+  wstring dir = root;
+  if (! dir.empty () && dir.back () != L'\\') dir += L'\\';
+  dir += LR"(Debuggers\x64)";
+  for (auto f : { LR"(\dbghelp.dll)", LR"(\dbgeng.dll)", LR"(\symsrv.dll)" })
+    if (GetFileAttributesW ((dir + f).c_str ()) == INVALID_FILE_ATTRIBUTES) return;
+  if (! LoadLibraryExW ((dir + LR"(\dbghelp.dll)").c_str (), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) return;
+  LoadLibraryExW ((dir + LR"(\symsrv.dll)").c_str (), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  g_debuggers = dir;
+}
+
 #include "memory.inl"
 #include "diagnose.inl"
+#include "loader.inl"
+#include "files.inl"
+#include "graphics.inl"
 
 struct Tool
 {
@@ -1172,14 +1210,16 @@ static const std::vector <Tool>& tools (void)
         { "referenced", d (B, "Only those that code refers to directly") },
         { "limit",      d (I, "Default 40") } }, { "groups" }, true, tool_diff },
 
-    { "sk_watch", "Records in the background when values in the game's memory change. Marks tell parts of it apart, e.g. capped and uncapped: "
-                  "mark, or keys for the user to press. Prefer summary to reading all events. Needs level memory.",
+    { "sk_watch", "Records in the background when values in the game's memory, or Special K's console variables, change. Marks tell parts of "
+                  "it apart, e.g. capped and uncapped: mark, or keys for the user to press. Prefer summary to reading all events. Needs level "
+                  "memory, or observe for variables alone.",
       { { "action",      d ({ { "type", "string" }, { "enum", { "start", "read", "stop", "mark", "save" } } },
                             "Default start, which ends an earlier one. save: writes a CSV file, and returns its path") },
         { "summary",     d (B, "read, stop: instead of events, per mark: least, most and average (by time), changes, seconds at each value, fastest change per second") },
         { "label",       d (S, "mark: what starts now") },
         { "keys",        d ({ { "type", "object" } }, "start: keys that mark, as in sk_capture, and their labels") },
         { "items",       d (names, "start: up to 64, as in sk_read") },
+        { "variables",   d (names, "start: up to 32 of Special K's console variables, e.g. FPS.Target; read through the bridge, at most every 50 ms") },
         { "seconds",     d (I, "start: default 60, at most 1800") },
         { "interval_ms", d (I, "start: default 10") },
         { "triggers",    d ({ { "type", "array" }, { "items", { { "type", "object" }, { "properties", {
@@ -1197,6 +1237,9 @@ static const std::vector <Tool>& tools (void)
         { "threads",     d (names, "Ids, or parts of names. Default: all, or when sampling the busy ones and the one of the window") },
         { "filter",      d (S, "Only stacks or threads with this text") },
         { "depth",       d (I, "Frames, default 24") },
+        { "symbols",     d ({ { "type", "string" }, { "enum", { "special_k", "server" } } },
+                            "Default special_k: only Special K's PDB next to it. server: also Windows' and the game's, from _NT_SYMBOL_PATH or "
+                            "Microsoft's symbol server; downloads what is not cached, so the first time can take minutes") },
         { "limit",       d (I, "Stacks, default 30; when sampling per thread, default 5") } }, { }, true, tool_stacks },
 
     { "sk_input", "Which keys, mouse buttons and gamepad buttons are down according to Windows and XInput, and where input goes, next to values "
@@ -1219,7 +1262,65 @@ static const std::vector <Tool>& tools (void)
                       "and in other files. For data, patterns are made of the instructions that refer to it. Needs level memory.",
       { { "at",    d (S, "Address, as in sk_read") },
         { "files", d (names, "Full paths of other builds to check it against") },
-        { "limit", d (I, "Default 5") } }, { "at" }, true, tool_signature } };
+        { "limit", d (I, "Default 5") } }, { "at" }, true, tool_signature },
+
+    { "sk_modules", "The game's modules in the order Windows loaded them: when (ms since the start), why (static, dynamic, delay-load...), "
+                    "for which module, and, if Special K logged it, which API and caller loaded it and the path asked for. Also who holds "
+                    "the loader lock, and modules whose DllMain has not run or failed. Also works while the game is hung. Needs level memory.",
+      { { "filter",  d (S, "Only modules whose path has this text") },
+        { "windows", d (B, "Also modules of Windows. Default true") },
+        { "limit",   d (I, "Default 400") } }, { }, true, tool_modules },
+
+    { "sk_timeline", "One timeline of the game's start and run, in ms since the process started: threads (with names and where they start), "
+                     "modules loaded, and Special K's log lines; the longest gaps; and what holds things up now (loader lock, modules not "
+                     "ready). For hangs and slow starts. Also works while the game is hung. Needs level memory.",
+      { { "from_ms", d ({ { "type", "number" } }, "Default 0") },
+        { "to_ms",   d ({ { "type", "number" } }, "Default: now") },
+        { "kinds",   d (names, "thread, module, log. Default all") },
+        { "logs",    d (names, "Only these log files. Default all written since the start") },
+        { "filter",  d (S, "Only events with this text") },
+        { "limit",   d (I, "Default 200, from from_ms on") } }, { }, true, tool_timeline },
+
+    { "sk_hooks", "Which functions something has hooked, and who: compares the code of Windows' graphics, input and system modules in the "
+                  "game with their files, follows each jump to its owner (Special K, an overlay, the game...), and checks import tables. "
+                  "For conflicts between hooks. Needs level memory.",
+      { { "modules", d (names, "Module names, or * for all. Default: graphics, input and system modules") },
+        { "owner",   d (S, "Only hooks whose owner or its kind has this text, e.g. Special K, RivaTuner, none") },
+        { "imports", d (B, "Also import tables of the game and of modules not of Windows. Default true") },
+        { "limit",   d (I, "Default 100") } }, { }, true, tool_hooks },
+
+    { "sk_dump", "Writes a minidump of the game to a file, for cdb or WinDbg: for hangs and states to look at offline, or to send to a developer. "
+                 "Pauses the game while writing. The file can hold personal data from the game's memory. Needs level memory.",
+      { { "kind",    d ({ { "type", "string" }, { "enum", { "stacks", "full" } } },
+                        "Default stacks: threads, stacks, modules, handles and memory they point to (megabytes). full: all memory (as big as the game's)") },
+        { "threads", d (names, "Ids, or parts of names. Default: all") },
+        { "comment", d (S, "Why, stored in the dump") } }, { }, true, tool_dump },
+
+    { "sk_config", "Special K's INI files for the attached game as they are on disk: which exist and when they were written, what master_ and "
+                   "custom_ INIs override, a key's value in each file and which one is in effect, or differences with another INI. Reads "
+                   "only files. Live values: sk_get.",
+      { { "filter",  d (S, "Section/Key, or part of either, e.g. FrameRate/Target or LimitEnforcementPolicy: its value in each file") },
+        { "compare", d (S, "Path of another .ini file, e.g. another game's: differences with the game's settings") },
+        { "limit",   d (I, "Default 100") } }, { }, true, tool_config },
+
+    { "sk_trace", "Records the game's calls to its DXGI swap chain and factory for a while: ResizeBuffers, ResizeTarget, SetFullscreenState, "
+                  "SetColorSpace1, SetHDRMetaData, SetMaximumFrameLatency, CreateSwapChain... with arguments, results, time, thread and caller "
+                  "(the game or Special K); Present and GetBuffer counted by flags. For swap chain, fullscreen and HDR problems. Replaces entries "
+                  "of their method tables until stop or sk_detach. D3D10-12 only. start needs level full.",
+      { { "action",  d ({ { "type", "string" }, { "enum", { "start", "read", "stop" } } }, "Default start, which ends an earlier one") },
+        { "seconds", d ({ { "type", "number" } }, "start: how long to record, default 10, at most 300") },
+        { "from",    d (I, "read, stop: first event") },
+        { "limit",   d (I, "read, stop: events, default 200") } }, { }, false, tool_trace },
+
+    { "sk_screenshot", "A picture of the game's window as it is on the screen (with overlays), and on an HDR monitor how bright it is in "
+                       "nits: average, peak, how much is above SDR white or the display's maximum, and outside Rec.709. Captures the "
+                       "screen from outside the game, so other windows in front of it show too, and exclusive fullscreen may fail.",
+      { { "area",       d ({ { "type", "string" }, { "enum", { "client", "window" } } }, "Default client: without the frame") },
+        { "brightness", d ({ { "type", "string" }, { "enum", { "sdr", "peak" } } },
+                           "HDR: how the picture maps light. sdr (default): SDR white is white, brighter is cut off. peak: the brightest is white") },
+        { "max_width",  d (I, "Of the picture, default 1280") },
+        { "save",       d (B, "Also write it at full size to the temporary folder: PNG, and in HDR a JPEG XR with the scRGB values") } },
+      { }, true, tool_screenshot } };
 
   return list;
 }
@@ -1250,9 +1351,14 @@ static json call_result (const string& name, const json& args)
   catch (const Error& e)          { out = { { "error", e.text } }; }
   catch (const std::exception& e) { out = { { "error", e.what () } }; }
 
+  json image; // A tool's picture goes in a content item of its own
+  if (out.is_object () && out.contains ("__image")) { image = out ["__image"]; out.erase ("__image"); }
+
   string text = out.dump (1, ' ', false, json::error_handler_t::replace);
   if (text.size () > 4000) text = out.dump (-1, ' ', false, json::error_handler_t::replace); // Mostly white space otherwise
-  return { { "content", json::array ({ { { "type", "text" }, { "text", text } } }) }, { "isError", failed } };
+  json content = json::array ({ { { "type", "text" }, { "text", text } } });
+  if (! image.is_null ()) content.push_back ({ { "type", "image" }, { "data", image ["data"] }, { "mimeType", image ["mimeType"] } });
+  return { { "content", content }, { "isError", failed } };
 }
 
 // ---- MCP ---------------------------------------------------------------------------
@@ -1384,6 +1490,7 @@ int wmain (int argc, wchar_t** argv)
 {
   SetProcessDpiAwarenessContext (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   InitializeCriticalSection (&g_pipe_lock); // Can be entered again by its owner
+  choose_debuggers ();
 
   std::vector <string> args;
   for (int i = 1; i < argc; ++i)

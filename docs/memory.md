@@ -9,7 +9,7 @@ other builds of the game. **Never use them on online games**, whatever the anti-
 | `sk_write` | Writes values or code; undone on disconnect | full |
 | `sk_capture` | Takes labelled snapshots of a module's data | memory |
 | `sk_diff` | Finds data that tells the labels apart | memory |
-| `sk_watch` | Records in the background when values change | memory |
+| `sk_watch` | Records in the background when values, or SK's console variables, change | memory (variables alone: observe) |
 | `sk_code` | Finds patterns and references, and disassembles | memory |
 | `sk_signature` | Makes patterns that find an address in other builds | memory |
 
@@ -49,6 +49,11 @@ Types: `u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 ptr`. An item is `address:type:cou
 `summary`: per mark, the least, most and average (by time), changes, seconds at each value, and the fastest change per second, over
 a tenth of a second. That answers most questions, e.g. whether something moves as fast in both, without reading thousands of events.
 `save` writes all of it to a CSV file in the temporary folder, with a column per value, and returns its path.
+
+`variables` adds Special K's console variables, e.g. `FPS.Target` or `TargetFPS`, next to the addresses: then "the limit was 60, and the
+game's own counter did this" is one record. They are read through the bridge, at most every 50 ms, so a change that is undone within that
+time can be missed. With variables alone, `observe` is enough. If the bridge stops answering, they stop being read, and `read` says why
+in `variables_stopped`; addresses go on.
 
 Only a module's writable sections are captured (default: the exe's). What is on the heap has to be reached through
 a pointer in there.

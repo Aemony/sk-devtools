@@ -1,6 +1,6 @@
 # Diagnosis tools
 
-Tools of [sk-mcp](mcp.md) that show what a game is doing. They need level memory, run outside of the game, and only read. They also work while
+Tools of [sk-mcp](mcp.md) that show what a game is doing, and how it was put together. They need level memory, run outside of the game, and only read. They also work while
 the game is hung, if it was attached before, or its bridge can still be reached.
 
 ## Stacks
@@ -17,6 +17,10 @@ the game is hung, if it was attached before, or its bridge can still be reached.
 - Special K's functions have names and lines if the PDB of exactly that build is next to its DLL; otherwise the result says so.
   Functions of Windows have names if they are exported. Others are `module+offset`, in 64-bit code with the start of the function they are in,
   e.g. `exe+0x1106 (in exe+0x10f0)`, which `sk_code` can disassemble. `functions` counts by that start. Nothing is downloaded.
+- `symbols` `server` also names Windows' functions, and the game's if its PDB can be found, from `_NT_SYMBOL_PATH`, or else Microsoft's
+  symbol server with a cache in `%LOCALAPPDATA%\sk-devtools\symbols`. **It downloads** what is not cached, so the first time can take
+  minutes. Downloading needs the Windows SDK's debuggers (Debugging Tools for Windows): Windows' own `dbghelp.dll` cannot, and without
+  them only PDBs already in the cache are used. `symbols` in the result lists the modules with and without a PDB.
 - `deadlock` and `waits_for` come from Windows, which knows mutexes, critical sections and sent messages. **It does not know events and slim locks
   (SRW locks)**, and not much about 32-bit games.
 - Samples count time, also while a thread waits. `cpu_percent` tells working from waiting. `functions` counts all shown threads together.
@@ -47,13 +51,138 @@ the game is hung, if it was attached before, or its bridge can still be reached.
 (`accuracy_ms`), so differences smaller than that mean nothing. If a `note` says that frames came too fast, only long ones count.
 It is the time between presents as Special K counts them, not when they were seen on the screen.
 
+## Modules
+
+`sk_modules` lists the game's modules in the order Windows loaded them, from what Windows' loader keeps in the game's memory:
+
+- `ms`: when, since the process started. `reason`: `static` (an import), `dynamic` (LoadLibrary), `delay-load`, `static (forwarder)` and so on.
+  `for`: the module that needed it, if Windows knows. A Special K loaded as `dxgi.dll` shows here which module made Windows load it.
+- `special_k_saw`: what Special K's log says about the load: the API (`LoadLibraryA`, `LoadLibraryExW`...), the module that called it, and the
+  path it asked for, exactly as passed. Special K logs these unless its debug option for loads is off. The first load of a name only.
+- `loader_lock`: the thread that holds Windows' loader lock, if one does. `not_ready`: modules whose DllMain has not run yet, or failed. Either one
+  that stays is where a hang at the start or at a load usually is; `sk_stacks` with that thread shows what it does.
+- `windows: false` leaves out modules of Windows that are fine; `filter` picks by path.
+
+## Timeline
+
+`sk_timeline` puts on one clock, in ms since the process started: threads (with their names, and where they start, e.g.
+`dxgi.dll!SK_..._Thread (thread.cpp:77)` with Special K's PDB), modules (as in `sk_modules`) and the lines of all of Special K's logs of this run.
+
+| Question | Call |
+|---|---|
+| Why does the start take so long? | Without arguments; `longest_gaps` says where nothing happened |
+| What happened around 2.5 seconds? | `from_ms` 2000, `to_ms` 3000 |
+| When did that DLL arrive, and what came after? | `filter` with its name, then `from_ms` |
+| Only Special K's own threads | `kinds` `["thread"]`, `filter` `[SK]` |
+
+- `now` says what holds things up at the moment: the loader lock's owner and modules that are not ready.
+- **Threads that have ended are not listed**: Windows keeps no record of them. Nor are waits on events and slim locks: `sk_stacks` shows those.
+- Special K writes the time of a log line in UTC (local time on Windows 7); the tool finds out which from the first line. Lines without a time
+  get the one before them.
+
+## Hooks
+
+`sk_hooks` compares the code of modules in the game with their files on disk, and follows each change that is a jump, through relays, to the
+code it leads to. Its module is the `owner`: `Special K`, an overlay (RivaTuner, Steam, Discord...), `the game`, or `no module` for code made
+while running. It also checks the import tables of the game and of its other modules that are not part of Windows.
+
+| Question | Call |
+|---|---|
+| Who hooks what? | Without arguments: Windows' graphics, input and system modules; `by_owner` counts |
+| Does an overlay hook the same functions as Special K? | `owner` `RivaTuner` (or its kind), then compare `at` with Special K's |
+| Is a hook of Special K missing? | `modules` `["dxgi.dll"]`, `owner` `Special K` |
+| Everything | `modules` `["*"]`; slower |
+
+- `to` lists every step: usually a relay outside any module, then the function that does the work, with Special K's names and lines if its PDB is
+  next to it. Functions of Windows have names if they are exported.
+- **Only the first hook of a function shows.** If two programs hook it, the second one's jump is reached from the first one's code, which this
+  does not follow.
+- `changed` (not a jump) is a change of another kind: a patch, or a module whose file changed on disk after it was loaded. A module changed in more
+  than 300 places is only counted: it is packed, or made while running.
+- Windows 11 rewrites the `fothk` section of its modules when it loads them; those are left out. Special K's own code, and writable code, are not
+  checked. Delay-loaded imports and hooks in COM tables (vtables) are not seen; hooks on the functions those tables point to are.
+
+## Dumps
+
+`sk_dump` writes a minidump to the temporary folder (`%TEMP%\sk-devtools`), for a hang or a state to look at later in cdb or WinDbg, or to
+send to whoever can read it.
+
+| Kind | Holds | Size |
+|---|---|---|
+| `stacks` (default) | Threads and their stacks, modules, handles, and the memory that stacks point to | megabytes |
+| `full` | All of the game's memory | as big as the game's memory; it checks for free space first |
+
+- `threads` keeps only some threads, by id or part of their name. `comment` is stored in the dump; cdb shows it when it opens it.
+- The game is paused while it is written: `paused_ms` says how long.
+- **A dump holds the game's memory**: it can hold names, paths, chat and account tokens. It stays on this machine unless the user sends it.
+  Delete it when done.
+- A 32-bit game is dumped by the 64-bit sk-mcp. A `stacks` dump adds each thread's 32-bit stack (up to 1 MB), its 32-bit TEB and the
+  32-bit registers WOW64 saved, and writes `x86_script` next to it, a cdb command file: cdb finds those registers by itself only in a
+  `full` dump, so the script points `.cxr` at each thread's. Open it with `cdb -z <dump> -cf <script>`, and delete it with the dump. In
+  a `full` dump, `.effmach x86` (or `!wow64exts.sw`) is enough.
+
+## Trace
+
+`sk_trace` records calls to the game's DXGI swap chain and its factory for `seconds` (default 10): `ResizeBuffers`, `ResizeBuffers1`, `ResizeTarget`,
+`SetFullscreenState`, `SetColorSpace1`, `SetHDRMetaData`, `SetMaximumFrameLatency`, `SetSourceSize`, `MakeWindowAssociation`, `CreateSwapChain`
+and `CreateSwapChainForHwnd`, each with its arguments, result, time, thread and caller. `Present`, `Present1` and `GetBuffer` come every frame, so
+they are only counted, by sync interval and flags, with how long they took and what they returned.
+
+| Question | Do |
+|---|---|
+| What happens when the game goes fullscreen or changes resolution? | `start`, have the user do it, then `stop` |
+| Does the game or Special K set HDR? | `start` before HDR is switched on: `SetColorSpace1` and `SetHDRMetaData`, and who calls them |
+| Which present flags really reach DXGI? | `start` for a second or two, `read`: `counts` |
+
+- It replaces entries of the **method tables** (vtables) of the swap chain that Special K reports and of its factory. Those are DXGI's own, shared by
+  every swap chain of the kind, so the trace shows what reaches DXGI after Special K: callers are usually Special K's wrapper, named with file and
+  line if its PDB is next to it. A flag that Special K adds, e.g. `ALLOW_TEARING`, shows in `counts`.
+- `stop` and disconnecting (`sk_detach`, or sk-mcp ending) put the entries back. An entry that something else has changed since is left, and
+  `left_in_place` names it; the call then still goes through the bridge, which only passes it on.
+- Starting needs level `full`, as it writes to the game's memory. D3D10, D3D11 and D3D12 only: not D3D9, OpenGL or Vulkan.
+- A game that is already running needs its bridge restarted (restart the game) after an update of sk-devtools, or it says it does not know `trace`.
+
+## Screenshot
+
+`sk_screenshot` returns a picture of the game's window as it is on the screen, overlays included, captured from outside the game with desktop
+duplication. On a monitor in HDR it reads the screen as scRGB (16-bit floats) and reports `light`: average, median, 99th percentile and highest
+brightness in nits, and how much of the picture is above SDR white (Windows' setting for that monitor), above the display's maximum, and
+outside Rec.709 (wide gamut).
+
+- The picture is SDR. `brightness` `sdr` (default) shows SDR white as white and cuts off what is brighter; `peak` shows the brightest part as white.
+  `save` also writes it at full size to `%TEMP%\sk-devtools`, as PNG, and in HDR as JPEG XR with the scRGB values.
+- **What is on the screen, not the swap chain**: other windows in front of the game are in it (`warning` says how much), and an exclusive
+  fullscreen game may not be capturable. Windows' own colour handling (HDR, SDR white, night light) is applied.
+- Needs only level `observe`.
+
 ## Tested
 
 `mcp\test\memory.ps1`, with SK 26.11.26 (x64 and 32-bit) as a local `dxgi.dll` in a small D3D11 app: a busy thread, a hung window, a deadlock (64-bit),
 names from the PDB, an open menu, values next to input, marks, summaries, CSV, and a slow frame.
 
+In version 0.5.0, with SK 26.11.4.1 (x64 and 32-bit) the same way, on Windows 11: the order, times, reasons and parents of modules, a dynamic load, a
+thread that holds the loader lock and lets go, Special K's log on the same clock as threads and modules, Special K's hooks with names and lines,
+and a hook of the app's own through a relay, and one in its import table. Not tested: real games, other overlays' hooks, Windows 10, and
+games without Special K's PDB.
+
+In version 0.6.0, the same way: symbols of Windows' modules from the symbol path (with the Windows SDK's debuggers installed), dumps of both
+kinds and of one thread, and that the app goes on after them. Not tested: a symbol download that is slow or fails, and opening the dumps in cdb
+(they were only checked to be minidumps).
+
+In version 0.7.0, the same way: a trace with the app's own `ResizeBuffers`, `SetColorSpace1` and a `SetMaximumFrameLatency` that fails, and
+Special K's own calls, all named; `Present` counted with the flag Special K adds; the method tables put back on `stop` and on detach; and a
+screenshot with the colour the app draws, on an SDR monitor. Not tested: HDR monitors (the brightness in nits, and JPEG XR), exclusive
+fullscreen, D3D12, and swap chains made while tracing.
+
+After 0.7.0, in Helltaker (a Unity game, 64-bit and 32-bit, SK 26.11.4.1 as a local `dxgi.dll`): a screenshot, a trace with Unity's
+`ResizeBuffers` and Special K's `SetColorSpace1`, both named; `sk_config` with the global folder found through the registry; `sk_watch`
+of SK variables while the frame limit changed; Windows' modules named from the symbol server (Unity's own have no PDB there); and dumps
+opened in cdb, with their comment and stacks. That test found, and these were fixed: the taskbar in front of the game was not counted as
+covering it; `stop` said the trace was still recording; `sk_watch` missed a variable's last change; its reads of variables filled the
+bridge's log (they are now left out of it); and a 32-bit `stacks` dump had no 32-bit stacks (now checked in cdb by `memory.ps1` too).
+
 In NieR: Automata (64-bit, global injection, SK 26.11.26 with its PDB): stacks once, with Special K's names and lines, and sampled while
 the game kept its frame rate; `sk_input` with a key, the middle mouse button and a gamepad button held, next to the game's own mouse
 buttons; and frame times at 144 FPS.
 
-Not tested: other games, games that protect themselves, and games running as administrator.
+Not tested: other games (apart from those above), games that protect themselves, and games running as administrator.

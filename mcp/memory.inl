@@ -1011,7 +1011,54 @@ struct Watch
   std::vector <u64>  changes;
   u64                samples  = 0;
   bool               full     = false;
+  std::vector <string> vars;       // Special K's console variables, after the items
+  string             vars_error;   // Why they stopped being read
+  u64                var_samples = 0;
+
+  size_t count   (void)     const { return items.size () + vars.size (); }
+  string name_of (size_t i) const { return i < items.size () ? items [i].text : vars [i - items.size ()]; }
 };
+
+// A console variable's exact text as JSON: true and false, numbers, or the text
+static json var_json (const string& s)
+{
+  if (s == "true")  return true;
+  if (s == "false") return false;
+  char* end = nullptr;
+  const double d = strtod (s.c_str (), &end);
+  if (! s.empty () && end && *end == '\0' && isfinite (d))
+  {
+    if (d == floor (d) && fabs (d) < 9e15) return (long long)d;
+    return d;
+  }
+  return s;
+}
+
+// Reads the variables through the bridge. Never throws; an empty result and a reason when it failed.
+static std::vector <json> read_vars (const std::vector <string>& names, string* why)
+{
+  try
+  {
+    // quiet: the bridge does not log it, as it comes many times a second
+    string data = json ({ { "op", "get" }, { "names", names }, { "quiet", true } }).dump (-1, ' ', false, json::error_handler_t::replace);
+    const Exchange e = exchange (&data, 5000);
+    if (e != EXCHANGED) { *why = e == NOT_CONNECTED ? "not connected to the game" : "the bridge did not answer"; return { }; }
+
+    const json r = json::parse (data);
+    if (! r.value ("ok", false)) { *why = r.value ("error", "unknown error"); return { }; }
+
+    std::vector <json> v;
+    for (auto& n : names)
+    {
+      const json& f = r ["found"];
+      if (! f.contains (n))                  v.push_back ("not registered");
+      else if (f [n].value ("kind", "") != "variable") v.push_back ("not a variable");
+      else                                   v.push_back (var_json (f [n].value ("value", "")));
+    }
+    return v;
+  }
+  catch (const std::exception& e) { *why = e.what (); return { }; }
+}
 
 static Watch* g_watch;
 
@@ -1024,11 +1071,27 @@ static DWORD WINAPI watch_thread (void* p)
   QueryPerformanceFrequency (&f);
   QueryPerformanceCounter (&start);
 
+  const double vars_every = std::max (w.interval, 50);
+  double       last_vars  = -1;
+
   timeBeginPeriod (1);
-  for (double t = 0; ! w.stop && t < w.seconds; )
+  // When stopped, one more time, so that a change just before stop is not missed between two reads of variables
+  bool last = false;
+  for (double t = 0; ! last && t < w.seconds; )
   {
+    last = w.stop != 0;
     QueryPerformanceCounter (&now);
     t = (double)(now.QuadPart - start.QuadPart) / (double)f.QuadPart;
+
+    // Console variables go through the bridge, so not as often, and not while holding the lock
+    std::vector <json> var_values;
+    string             var_error;
+    const bool         vars_due = ! w.vars.empty () && w.vars_error.empty () && (last || (t - last_vars) * 1000 >= vars_every);
+    if (vars_due)
+    {
+      last_vars  = t;
+      var_values = read_vars (w.vars, &var_error);
+    }
 
     AcquireSRWLockExclusive (&w.lock);
     w.t = t;
@@ -1046,10 +1109,21 @@ static DWORD WINAPI watch_thread (void* p)
       }
       k.down = now_down;
     }
-    for (size_t i = 0; i < w.items.size (); ++i)
+    if (vars_due)
+    {
+      if (var_values.empty ()) w.vars_error = var_error.empty () ? "unknown error" : var_error;
+      else                     ++w.var_samples;
+    }
+
+    for (size_t i = 0; i < w.count (); ++i)
     {
       json v;
-      try
+      if (i >= w.items.size ())
+      {
+        if (var_values.empty ()) continue; // Not read this time
+        v = var_values [i - w.items.size ()];
+      }
+      else try
       {
         BYTE      b [8] = { };
         const u64 at    = resolve (w.r, w.items [i].address);
@@ -1070,8 +1144,9 @@ static DWORD WINAPI watch_thread (void* p)
             x.last = ms;
             say.push_back ({ x.text, x.type });
           }
-        }        w.last [i] = v;
-        changed [w.items [i].text] = v;
+        }
+        w.last [i] = v;
+        changed [w.name_of (i)] = v;
       }
     }
 
@@ -1093,7 +1168,7 @@ static DWORD WINAPI watch_thread (void* p)
     }
 
     if (WaitForSingleObject (w.r.process, 0) == WAIT_OBJECT_0) break; // The game has closed
-    Sleep (w.interval);
+    if (! last) Sleep (w.interval);
   }
   timeEndPeriod (1);
 
@@ -1120,11 +1195,11 @@ static json watch_summary (const Watch& w)
     if (e.contains ("mark")) { parts.back ().to = e ["t"]; parts.push_back ({ e ["mark"], e ["t"], w.t }); }
 
   // Each item's values, and when they began
-  std::vector <std::vector <std::pair <double, json>>> all (w.items.size ());
+  std::vector <std::vector <std::pair <double, json>>> all (w.count ());
   for (auto& e : w.events)
     if (e.contains ("changed"))
-      for (size_t i = 0; i < w.items.size (); ++i)
-        if (e ["changed"].contains (w.items [i].text)) all [i].push_back ({ e ["t"], e ["changed"] [w.items [i].text] });
+      for (size_t i = 0; i < w.count (); ++i)
+        if (e ["changed"].contains (w.name_of (i))) all [i].push_back ({ e ["t"], e ["changed"] [w.name_of (i)] });
 
   json out = json::array ();
   for (auto& p : parts)
@@ -1132,7 +1207,7 @@ static json watch_summary (const Watch& w)
     if (out.size () >= 100) break;
     if (p.to - p.from < .001 && parts.size () > 1) continue; // A mark right at the start
     json items = json::array ();
-    for (size_t i = 0; i < w.items.size (); ++i)
+    for (size_t i = 0; i < w.count (); ++i)
     {
       const auto& v = all [i];
       std::vector <std::pair <double, json>> in; // With the value that it began with
@@ -1145,7 +1220,7 @@ static json watch_summary (const Watch& w)
       }
       if (! first.is_null ()) in.insert (in.begin (), { p.from, first });
 
-      json j = { { "item", w.items [i].text }, { "changes", changes } };
+      json j = { { "item", w.name_of (i) }, { "changes", changes } };
       if (in.empty ()) { items.push_back (j); continue; }
 
       std::map <string, double> at; // Seconds at each value
@@ -1209,18 +1284,18 @@ static wstring save_watch (const Watch& w)
   auto quoted = [](string t) { string q = "\""; for (char c : t) { if (c == '"') q += '"'; q += c; } return q + "\""; };
 
   string line = "t,mark";
-  for (auto& i : w.items) line += "," + quoted (i.text);
+  for (size_t i = 0; i < w.count (); ++i) line += "," + quoted (w.name_of (i));
   fputs ((line + "\n").c_str (), f);
 
-  std::vector <string> now (w.items.size ());
+  std::vector <string> now (w.count ());
   for (auto& e : w.events)
   {
     line = e ["t"].dump () + "," + (e.contains ("mark") ? quoted (e ["mark"]) : "");
-    for (size_t i = 0; i < w.items.size (); ++i)
+    for (size_t i = 0; i < w.count (); ++i)
     {
-      if (e.contains ("changed") && e ["changed"].contains (w.items [i].text))
+      if (e.contains ("changed") && e ["changed"].contains (w.name_of (i)))
       {
-        const json& v = e ["changed"] [w.items [i].text];
+        const json& v = e ["changed"] [w.name_of (i)];
         now [i] = v.is_string () ? quoted (v) : v.dump ();
       }
       line += "," + now [i];
@@ -1237,12 +1312,35 @@ static json tool_watch (const json& a)
 
   if (action == "start")
   {
-    const Reader r = reader ();
+    // Only console variables need no more than observe
+    const bool         memory = a.contains ("items");
+    std::vector <string> vars;
+    if (a.contains ("variables")) vars = strings_of (a, "variables", 32);
+    if (! memory && vars.empty ()) throw Error { "Give items, variables or both" };
+
+    Reader r;
+    if (memory) r = reader ();
+    else        require (OBSERVE, "Watching console variables");
+
     std::vector <Item> items;
-    for (auto& s : strings_of (a, "items", 64))
+    if (memory) for (auto& s : strings_of (a, "items", 64))
     {
       items.push_back (item_of (r, s));
       if (items.back ().count != 1) throw Error { "Watches take single values: " + s };
+    }
+    for (auto& v : vars)
+    {
+      for (auto& i : items) if (i.text == v) throw Error { v + " is both an item and a variable" };
+      if (std::count (vars.begin (), vars.end (), v) > 1) throw Error { v + " is there twice" };
+    }
+    if (! vars.empty ()) // Unknown names would only ever read "not registered"
+    {
+      const json found = ask_bridge ({ { "op", "get" }, { "names", vars } }) ["found"];
+      for (auto& v : vars)
+      {
+        if (! found.contains (v))                              throw Error { v + " is not one of Special K's console names; see sk_get" };
+        if (found [v].value ("kind", "") != "variable")        throw Error { v + " is a command, not a variable" };
+      }
     }
 
     std::vector <Trigger> triggers;
@@ -1254,9 +1352,11 @@ static json tool_watch (const json& a)
         for (auto& k : x.items ())
           if (k.key () != "item" && k.key () != "equals" && k.key () != "text" && k.key () != "type") throw Error { "Unknown key " + k.key () + " in triggers" };
 
-        Trigger t { items.size (), x.at ("equals"), x.at ("text"), notify_type (x.value ("type", "info")) };
-        for (size_t i = 0; i < items.size (); ++i) if (items [i].text == x.at ("item").get <string> ()) t.item = i;
-        if (t.item == items.size ()) throw Error { "The item of a trigger must be one of items" };
+        const size_t all = items.size () + vars.size ();
+        const string of  = x.at ("item");
+        Trigger t { all, x.at ("equals"), x.at ("text"), notify_type (x.value ("type", "info")) };
+        for (size_t i = 0; i < all; ++i) if ((i < items.size () ? items [i].text : vars [i - items.size ()]) == of) t.item = i;
+        if (t.item == all)           throw Error { "The item of a trigger must be one of items or variables" };
         if (t.text.empty ())         throw Error { "A trigger needs a text" };
         triggers.push_back (t);
       }
@@ -1281,24 +1381,32 @@ static json tool_watch (const json& a)
     w->keys     = keys;
     w->r        = r;
     w->items    = items;
+    w->vars     = vars;
     w->interval = std::clamp (a.value ("interval_ms", 10), 1, 5000);
     w->seconds  = std::clamp (a.value ("seconds", 60), 1, 1800);
-    w->last.resize    (items.size ());
-    w->changes.resize (items.size ());
+    w->last.resize    (w->count ());
+    w->changes.resize (w->count ());
     w->r.process = nullptr;
     g_watch      = w;
 
     // Its own handle, that can also be waited on
-    w->r.process = OpenProcess (PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, g_game.pid);
+    w->r.process = OpenProcess ((memory ? PROCESS_VM_READ | PROCESS_QUERY_INFORMATION : PROCESS_QUERY_LIMITED_INFORMATION) | SYNCHRONIZE,
+                                FALSE, g_game.pid);
     if (w->r.process) w->thread = CreateThread (nullptr, 0, watch_thread, w, 0, nullptr);
     if (! w->thread) { end_watch (); throw Error { "Could not start watching" }; }
 
-    return { { "watching", items.size () }, { "seconds", w->seconds },
+    json out = { { "watching", items.size () }, { "seconds", w->seconds },
              { "note", "Runs in the background. Use action read to see the changes so far, and stop to end it" } };
+    if (! vars.empty ())
+    {
+      out ["variables"] = vars.size ();
+      out ["variables_every_ms"] = std::max (w->interval, 50);
+    }
+    return out;
   }
 
-  require (MEMORY, "Watching");
-  if (! g_watch) throw Error { "Nothing is being watched" };
+  if (! g_watch) { require (OBSERVE, "Watching"); throw Error { "Nothing is being watched" }; }
+  require (g_watch->items.empty () ? OBSERVE : MEMORY, "Watching");
   if (action != "read" && action != "stop" && action != "mark" && action != "save") throw Error { "action must be start, read, stop, mark or save" };
 
   if (action == "mark")
@@ -1336,8 +1444,8 @@ static json tool_watch (const json& a)
 
   size_t i = from;
   for (; ! summary && i < w.events.size () && events.size () < limit; ++i) events.push_back (w.events [i]);
-  for (size_t k = 0; k < w.items.size (); ++k)
-    items.push_back ({ { "item", w.items [k].text }, { "changes", w.changes [k] }, { "now", w.last [k] } });
+  for (size_t k = 0; k < w.count (); ++k)
+    items.push_back ({ { "item", w.name_of (k) }, { "changes", w.changes [k] }, { "now", w.last [k] } });
 
   json out = { { "running", w.done == 0 }, { "samples", w.samples }, { "items", items }, { "events", events },
                { "total_events", w.events.size () } };
@@ -1345,6 +1453,11 @@ static json tool_watch (const json& a)
   else if (i < w.events.size ()) out ["next_from"] = i;
   if (! w.triggers.empty ()) { out ["notifications"] = w.fired; if (w.fired) out ["last_notification"] = w.notified; }
   if (w.full)               out ["warning"]   = "Too many changes; the last ones were not kept";
+  if (! w.vars.empty ())
+  {
+    out ["variable_samples"] = w.var_samples;
+    if (! w.vars_error.empty ()) out ["variables_stopped"] = "Console variables are no longer read: " + w.vars_error;
+  }
   ReleaseSRWLockExclusive (&w.lock);
 
   if (action == "stop") end_watch ();
@@ -1466,7 +1579,8 @@ private:
     const bool ok = fwrite (b.data (), 1, b.size (), f) == b.size ();
     if (fclose (f) || ! ok) throw Error { "Could not write a temporary file" };
 
-    static HMODULE dll = LoadLibraryExW (L"dbgeng.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static HMODULE dll = g_debuggers.empty () ? LoadLibraryExW (L"dbgeng.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                                              : LoadLibraryExW ((g_debuggers + LR"(\dbgeng.dll)").c_str (), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     auto create = dll ? (HRESULT (WINAPI *)(REFIID, void **))GetProcAddress (dll, "DebugCreate") : nullptr;
     if (! create || FAILED (create (__uuidof (IDebugClient), (void **)&m_client))) throw Error { "The debugger engine of Windows is not available" };
 

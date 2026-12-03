@@ -14,11 +14,11 @@ The tools are those of the `special-k` MCP server (`docs/mcp.md`).
    Tell the user about `leftover_changes` and warnings.
 3. `sk_snapshot` as the baseline, then `sk_log` for what the snapshot raises.
 4. Before changing anything, read `docs/console.md`: "Syntax", "Before changing anything" and the names you need. Look names
-   up with `sk_get`.
+   up with `sk_get`. A setting is not what the user expects: `sk_config` with `filter` shows which INI file sets it.
 5. Ask for `settings` only when needed, and `full` only for a specific command. Prefer settings that are not global
    (`OSD.*` and `Platform.*` are shared by all games).
 6. Change one thing at a time. Compare `after` with what you sent, and check the effect some other way (`sk_frames`,
-   `sk_log`, a screenshot or the user).
+   `sk_log`, `sk_screenshot` or the user). To see a variable change over time, e.g. while the user plays, `sk_watch` with `variables`.
 7. `sk_detach` before the game closes, and check that everything was restored. Use `keep_changes` only when the user asks.
 8. Report what you saw, what you changed and restored, and what you could not verify. If the bridge was added to the
    INI, remind the user to remove it.

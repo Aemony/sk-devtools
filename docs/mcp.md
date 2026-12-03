@@ -15,11 +15,16 @@ user's desktop.
 | `sk_get` | Console names: type, exact value or help. Never runs anything | observe |
 | `sk_frames` | Frame rate over a time, and how evenly frames came | observe |
 | `sk_log` | Lists SK's logs, or reads the end of one | observe |
+| `sk_config` | SK's INI files on disk: which exist, what `master_` and `custom_` override, a key in each file, or differences with another INI | observe |
 | `sk_set` | Changes a variable; journaled | settings (some: full) |
 | `sk_restore` | Puts changed settings and memory back, also settings an earlier session left | settings |
 | `sk_run` | Runs a console command; not undoable | full |
 | `sk_read`, `sk_capture`, `sk_diff`, `sk_watch`, `sk_code`, `sk_signature` | Find addresses in the game's memory; see [memory.md](memory.md) | memory |
 | `sk_stacks`, `sk_input` | Show what the game's threads do, and what input there is; see [diagnose.md](diagnose.md) | memory |
+| `sk_modules`, `sk_timeline`, `sk_hooks` | Show how the game was put together: modules and their loads, one timeline of the start, and hooks; see [diagnose.md](diagnose.md) | memory |
+| `sk_dump` | Writes a minidump of the game for cdb or WinDbg; see [diagnose.md](diagnose.md) | memory |
+| `sk_screenshot` | A picture of the game's window as on screen, and in HDR how bright it is; see [diagnose.md](diagnose.md) | observe |
+| `sk_trace` | Records the game's calls to its DXGI swap chain and factory; see [diagnose.md](diagnose.md) | full (to start) |
 | `sk_write` | Writes to the game's memory or code | full |
 | `sk_notify` | Shows the player a notification in the game; see [Notifications](#notifications) | observe |
 | `sk_detach` | Disconnects, and puts changed settings and memory back unless told to keep them | none |
