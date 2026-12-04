@@ -23,7 +23,7 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 - Requests run one at a time on the bridge's own thread, as SK's console does not lock; see "Threads" in
   [console.md](console.md).
 - Every request and the start of its reply are written to `sk-bridge.log` in SK's config folder, apart from requests with `quiet` true
-  (`get`, `frames`, `code`) that succeed.
+  (`get`, `frames`, `code`, `guard`) that succeed.
   Delete it when you like.
 - `sk-bridge.journal.json` there holds the old values of changed settings; it is written before each change.
 
@@ -33,7 +33,9 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 | `get` | `names`, `quiet` | Types and exact values. With `quiet` true, a successful `get` is left out of `sk-bridge.log` (for repeated reads) |
 | `set` | `name`, `value` | Changes a variable. Refuses text that SK would turn into 0, and text values over 31 characters |
 | `run` | `line` | Runs a command; refuses variables |
-| `frames` | `ms`, `times`, `now` | Frames drawn over a time; with `times` also how long they took. With `now` true, only SK's frame count, at once |
+| `frames` | `ms`, `times`, `now`, `record` | Frames drawn over a time; with `times` also how long they took. With `now` true, only SK's frame count, at once. `record` `start` (with `ms`) records when each frame began, on a thread of its own; `stop` returns those times in QPC units |
+| `guard` | `on` | Before sk-mcp pauses threads: notes how often each thread is suspended, and resumes any that are more so if sk-mcp's process ends while it is on. Returns the guard's own thread, which must not be paused |
+| `files` | `action` (`start`, `read`, `stop`), `seconds`, `slow_ms`, `all`, `limit` | Hooks ntdll's file functions and records opens and reads with frame times; see [diagnose.md](diagnose.md#files). Disabled on `stop` and on disconnect |
 | `code` | `addresses` (at most 4096), `names` | For addresses outside modules (JIT code): on 64-bit the unwind data Windows has for them (`RtlLookupFunctionEntry`), and in a game with Mono, the method's start, size and name. Mono is asked from another thread for at most 2 s; after that the reply is `busy` until that call ends |
 | `graphics` | | Device and swap chain |
 | `restore` | `names` (optional) | Undoes changes |

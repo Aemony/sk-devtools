@@ -155,6 +155,13 @@ public:
     bool                 ok;
 
     if (SuspendThread (thread) == (DWORD)-1) { CloseHandle (thread); return { }; }
+    LARGE_INTEGER at;
+    QueryPerformanceCounter (&at);
+    m_paused_at = (u64)at.QuadPart;
+
+    // For memory.ps1 only: keeps the thread paused, so that sk-mcp can be killed meanwhile
+    static const DWORD hold = [] { wchar_t v [16] = { }; return GetEnvironmentVariableW (L"SK_DEVTOOLS_TEST_HOLD_MS", v, 15) ? (DWORD)_wtoi (v) : 0; } ();
+    if (hold) Sleep (hold);
 
     if (m_r.x64) { c.ContextFlags = CONTEXT_FULL;       ok = GetThreadContext      (thread, &c); }
     else         { w.ContextFlags = WOW64_CONTEXT_FULL; ok = Wow64GetThreadContext (thread, &w); }
@@ -193,6 +200,16 @@ public:
     }
     CloseHandle (thread);
     return frames;
+  }
+
+  // When the last walk paused its thread, in QPC units
+  u64 paused_at (void) const { return m_paused_at; }
+
+  // Whether the address is in a module of Windows (system32...) or Special K, which hooks many of Windows' functions
+  bool in_system (u64 address)
+  {
+    StackModule* m = module_of (address);
+    return m && (in_windows (m->mod.path) || is_special_k (m->mod.path));
   }
 
   // Frames other than the first are return addresses: the call is before them
@@ -452,7 +469,7 @@ private:
   std::vector <StackModule>  m_mods;
   std::map <u64, string>     m_names;
   std::vector <BYTE>         m_stack;
-  u64                        m_low = 0, m_high = 0, m_sk = 0;
+  u64                        m_low = 0, m_high = 0, m_sk = 0, m_paused_at = 0;
   DWORD                      m_options     = 0;
   bool                       m_initialized = false, m_symbols = false, m_server = false, m_download = false;
   std::map <u64, JitFunction> m_jit;     // By start
@@ -537,18 +554,67 @@ static json wait_chain (HWCT session, DWORD tid, const std::map <DWORD, string>&
   return { { "waits_for", chain }, { "deadlock", cycle != FALSE } };
 }
 
+// While sk-mcp pauses threads of the game: if sk-mcp is killed meanwhile, the bridge resumes them (bridge/guard.inl)
+struct PauseGuard
+{
+  bool   on     = false;
+  DWORD  thread = 0;      // The bridge's guard thread, which must never be paused
+  string why;             // Why there is none
+
+  PauseGuard ()
+  {
+    string d = R"({"op":"guard","on":true,"quiet":true})";
+    const Exchange e = exchange (&d, 2000);
+    const json     g = e == EXCHANGED ? json::parse (d, nullptr, false) : json ();
+    if (g.is_object () && g.value ("ok", false)) { on = true; thread = g.value ("guard_thread", 0u); return; }
+    why = e == NOT_CONNECTED                                         ? "the bridge is not connected" :
+          e != EXCHANGED                                             ? "the bridge did not answer" :
+          g.is_object () && g.value ("error", "").find ("Unknown operation") == 0 ? "the game's bridge is from an older sk-devtools (restart the game)" :
+          g.is_object ()                                             ? g.value ("error", "unknown") : "unknown";
+  }
+  ~PauseGuard ()
+  {
+    if (! on) return;
+    string d = R"({"op":"guard","on":false,"quiet":true})";
+    exchange (&d, 2000);
+  }
+};
+
+// The function of a frame's name, without where in it
+static string function_of (const string& n)
+{
+  const size_t in   = n.find (" (in ");
+  const size_t plus = n.rfind ('+', n.find (" ("));
+  return in != string::npos                                   ? n.substr (in + 5, n.size () - in - 6) :
+         n.find ('!') != string::npos && plus != string::npos ? n.substr (0, plus) : n;
+}
+
 static json tool_stacks (const json& a)
 {
   require (MEMORY, "Reading stacks");
   const Reader r = reader ();
 
-  const int    samples  = std::clamp (a.value ("samples", 1), 1, 2000),
-               interval = std::clamp (a.value ("interval_ms", 10), 1, 1000),
+  // slow_ms: samples for a while, and keeps those taken during frames that took longer
+  const bool   slow     = a.contains ("slow_ms");
+  const double slow_ms  = slow ? std::clamp (a ["slow_ms"].get <double> (), 1.0, 10000.0) : 0;
+  const double for_s    = std::clamp (a.value ("seconds", 10.0), 1.0, 60.0);
+  if (slow && a.contains ("samples")) throw Error { "slow_ms samples for seconds: leave samples out" };
+  if (! slow && a.contains ("seconds")) throw Error { "seconds goes with slow_ms" };
+
+  const int    samples  = slow ? INT_MAX : std::clamp (a.value ("samples", 1), 1, 2000),
+               interval = std::clamp (a.value ("interval_ms", slow ? 2 : 10), 1, 1000),
                depth    = std::clamp (a.value ("depth", 24), 1, 100);
-  const size_t limit    = (size_t)std::clamp (a.value ("limit", samples > 1 ? 5 : 30), 1, 500);
+  const bool   sampling = slow || samples > 1;
+  const size_t limit    = (size_t)std::clamp (a.value ("limit", sampling ? 5 : 30), 1, 500);
   const string filter   = lower (a.value ("filter", ""));
 
-  if ((long long)samples * interval > 20000) throw Error { "Samples times interval must be at most 20 seconds" };
+  if (! slow && (long long)samples * interval > 20000) throw Error { "Samples times interval must be at most 20 seconds" };
+
+  const string symbols = a.value ("symbols", "special_k");
+  if (symbols != "special_k" && symbols != "server") throw Error { "symbols must be special_k or server" };
+
+  // Before the threads are listed, so that the guard knows all of them
+  PauseGuard guard;
 
   // Threads
   std::vector <ThreadInfo> all;
@@ -556,6 +622,7 @@ static json tool_stacks (const json& a)
   const DWORD gui = GetWindowThreadProcessId (main_window (g_game.pid), nullptr);
   for (DWORD t : threads_of (g_game.pid))
   {
+    if (guard.on && t == guard.thread) continue;
     ThreadInfo i { t, ThreadInfo::name_of (t), t == gui };
     i.cpu = ThreadInfo::time (t);
     names [t] = i.name;
@@ -574,7 +641,7 @@ static json tool_stacks (const json& a)
       if (chosen.size () == before) throw Error { "The game has no thread " + s };
     }
   }
-  else if (samples > 1)
+  else if (sampling)
   {
     // The ones that are busy, and the one with the window
     Sleep (250);
@@ -589,8 +656,19 @@ static json tool_stacks (const json& a)
                       { return x.window != y.window ? x.window : x.cpu > y.cpu; });
   }
 
-  const string symbols = a.value ("symbols", "special_k");
-  if (symbols != "special_k" && symbols != "server") throw Error { "symbols must be special_k or server" };
+  // When each frame was seen: the bridge records it on its own thread, while the stacks are sampled here
+  if (slow)
+  {
+    json q = { { "op", "frames" }, { "record", "start" }, { "ms", (int)(for_s * 1000) + 3000 }, { "quiet", true } };
+    json g;
+    try { g = ask_bridge (q, 5000); }
+    catch (const Error& e)
+    {
+      if (e.text.find ("record must") != string::npos) throw Error { "The game's bridge is older than this tool: restart the game for slow_ms" };
+      throw;
+    }
+    if (! g.contains ("recording")) throw Error { "The game's bridge is older than this tool: restart the game for slow_ms" };
+  }
 
   Walker walker (r, symbols == "server");
   walker.use_game_code ();
@@ -617,7 +695,7 @@ static json tool_stacks (const json& a)
     return false;
   };
 
-  if (samples == 1)
+  if (! sampling)
   {
     HWCT wct = OpenThreadWaitChainSession (0, nullptr);
     std::vector <json> groups;
@@ -645,8 +723,10 @@ static json tool_stacks (const json& a)
   }
   else
   {
-    struct Seen { std::map <std::vector <u64>, int> stacks; int count = 0; };
-    std::vector <Seen> seen (chosen.size ());
+    struct Seen   { std::map <std::vector <u64>, int> stacks; int count = 0; };
+    struct Sample { size_t thread; u64 at; std::vector <u64> pcs; };
+    std::vector <Seen>   seen (chosen.size ());
+    std::vector <Sample> taken_list;   // slow_ms: all of them, until it is known which frame each was in
 
     for (auto& t : chosen) t.used = -ThreadInfo::time (t.tid);
 
@@ -661,17 +741,77 @@ static json tool_stacks (const json& a)
       {
         auto pcs = walker.walk (chosen [i].tid, depth);
         if (pcs.empty ()) continue;
+        if (slow) { if (taken_list.size () < 400000) taken_list.push_back ({ i, walker.paused_at (), std::move (pcs) }); continue; }
         ++seen [i].stacks [pcs];
         ++seen [i].count;
       }
       QueryPerformanceCounter (&now);
       const double ms = (double)(now.QuadPart - start.QuadPart) * 1000 / (double)f.QuadPart, next = (taken + 1.0) * interval;
-      if (ms > 30000 || ! running ()) { ++taken; break; }
+      if (ms > (slow ? for_s * 1000 : 30000) || ! running ()) { ++taken; break; }
       if (next > ms) Sleep ((DWORD)(next - ms) + 1);
     }
     timeEndPeriod (1);
     QueryPerformanceCounter (&now);
     const double seconds = (double)(now.QuadPart - start.QuadPart) / (double)f.QuadPart;
+
+    // Which samples were in slow frames
+    json   frames_j, slow_list = json::array ();
+    std::map <string, std::pair <int, int>> compare; // Function: samples in slow frames, in others
+    int    in_slow = 0, in_other = 0;
+    if (slow)
+    {
+      const json rec = ask_bridge ({ { "op", "frames" }, { "record", "stop" }, { "quiet", true } }, 10000);
+      const auto stamps = rec.value ("stamps", std::vector <u64> ());
+      const u64  end    = rec.value ("now", (u64)now.QuadPart);
+      const double fq   = (double)rec.value ("frequency", (long long)f.QuadPart);
+      auto ms_between = [&](u64 a, u64 b) { return (double)(b - a) * 1000 / fq; };
+
+      std::vector <double> d;
+      for (size_t k = 1; k < stamps.size (); ++k) d.push_back (ms_between (stamps [k - 1], stamps [k]));
+      struct Frame { double at, ms; int samples = 0; bool unfinished = false; };
+      std::map <size_t, Frame> slow_frames; // By the index of the stamp that ends it (stamps.size (): not ended yet)
+      for (size_t k = 1; k < stamps.size (); ++k)
+        if (d [k - 1] > slow_ms) slow_frames [k] = { ms_between ((u64)start.QuadPart, stamps [k - 1]), d [k - 1] };
+      if (! stamps.empty () && ms_between (stamps.back (), end) > slow_ms)
+        slow_frames [stamps.size ()] = { ms_between ((u64)start.QuadPart, stamps.back ()), ms_between (stamps.back (), end), 0, true };
+
+      // The functions of each distinct stack, once
+      std::map <std::vector <u64>, std::vector <string>> fns;
+      for (auto& s : taken_list)
+      {
+        const size_t k  = std::upper_bound (stamps.begin (), stamps.end (), s.at) - stamps.begin ();
+        if (k == 0) continue;   // Before the first frame that was seen
+        auto it = slow_frames.find (k);
+        const bool is_slow = it != slow_frames.end ();
+
+        auto& list = fns [s.pcs];
+        if (list.empty ())
+        {
+          const json names_j = text (s.pcs);
+          std::set <string> once;
+          for (auto& n : names_j) { string fn = function_of (n.get <string> ()); if (once.insert (fn).second) list.push_back (fn); }
+        }
+        for (auto& fn : list) (is_slow ? compare [fn].first : compare [fn].second) += 1;
+        if (is_slow) { ++it->second.samples; ++in_slow; ++seen [s.thread].stacks [s.pcs]; ++seen [s.thread].count; }
+        else ++in_other;
+      }
+
+      std::vector <Frame> sf;
+      for (auto& x : slow_frames) sf.push_back (x.second);
+      std::stable_sort (sf.begin (), sf.end (), [](const Frame& x, const Frame& y) { return x.ms > y.ms; });
+      auto r2 = [](double v) { return (double)(long long)(v * 100 + .5) / 100; };
+      for (size_t i = 0; i < sf.size () && i < 10; ++i)
+      {
+        json j = { { "at_ms", r2 (sf [i].at) }, { "ms", r2 (sf [i].ms) }, { "samples", sf [i].samples } };
+        if (sf [i].unfinished) j ["unfinished"] = true;
+        slow_list.push_back (j);
+      }
+      double median = 0;
+      if (! d.empty ()) { auto m = d; std::nth_element (m.begin (), m.begin () + m.size () / 2, m.end ()); median = m [m.size () / 2]; }
+      frames_j = { { "count", d.size () }, { "slow", slow_frames.size () }, { "slow_ms", slow_ms }, { "median_ms", r2 (median) } };
+      if (! d.empty ()) frames_j ["longest_ms"] = r2 (*std::max_element (d.begin (), d.end ()));
+      if (rec.value ("missed", 0ull) > d.size () / 20) frames_j ["note"] = "Many frames came too fast to tell apart; only long ones are real";
+    }
 
     json list = json::array ();
     std::map <string, std::pair <int, int>> functions; // Self, total
@@ -691,19 +831,14 @@ static json tool_stacks (const json& a)
         std::set <string> once;
         for (size_t k = 0; k < frames.size (); ++k)
         {
-          // The function, without where in it
-          string       n    = frames [k];
-          const size_t in   = n.find (" (in ");
-          const size_t plus = n.rfind ('+', n.find (" ("));
-          const string fn   = in != string::npos                                ? n.substr (in + 5, n.size () - in - 6) :
-                              n.find ('!') != string::npos && plus != string::npos ? n.substr (0, plus) : n;
+          const string fn = function_of (frames [k]);
           if (k == 0) { functions [fn].first += s.second; frames [0] = fn; }
           if (once.insert (fn).second) functions [fn].second += s.second;
         }
         merged [frames.get <std::vector <string>> ()] += s.second;
         total += s.second;
       }
-      if (merged.empty ()) continue;
+      if (merged.empty () && ! slow) continue;
 
       std::vector <std::pair <int, std::vector <string>>> top;
       for (auto& m : merged) top.push_back (std::make_pair (m.second, m.first));
@@ -720,20 +855,41 @@ static json tool_stacks (const json& a)
       list.push_back (j);
     }
 
-    std::vector <std::pair <string, std::pair <int, int>>> top (functions.begin (), functions.end ());
-    std::stable_sort (top.begin (), top.end (), [](auto& x, auto& y) { return x.second.second > y.second.second; });
     json fn = json::array ();
-    for (size_t i = 0; i < top.size () && i < 25; ++i)
-      fn.push_back ({ { "function", top [i].first }, { "self", top [i].second.first }, { "total", top [i].second.second } });
+    if (slow)
+    {
+      // What is in the samples of slow frames more often than in the others
+      std::vector <std::pair <string, std::pair <double, double>>> top;
+      for (auto& c : compare)
+        if (in_slow) top.push_back ({ c.first, { 100.0 * c.second.first / in_slow, in_other ? 100.0 * c.second.second / in_other : 0.0 } });
+      std::stable_sort (top.begin (), top.end (), [](auto& x, auto& y) { return x.second.first - x.second.second > y.second.first - y.second.second; });
+      for (size_t i = 0; i < top.size () && i < 25; ++i)
+        fn.push_back ({ { "function", top [i].first }, { "slow_percent", (int)(top [i].second.first + .5) }, { "other_percent", (int)(top [i].second.second + .5) } });
 
-    out = { { "samples", taken }, { "seconds", seconds }, { "threads", list }, { "all_samples", total }, { "functions", fn },
-            { "note", "Samples count time, also while waiting. Use cpu_percent to tell working from waiting" } };
+      out = { { "seconds", seconds }, { "samples_in_slow_frames", in_slow }, { "samples_in_other_frames", in_other }, { "frames", frames_j },
+              { "slow_frames", slow_list }, { "threads", list }, { "functions", fn },
+              { "note", "stacks are only of samples taken during frames over slow_ms. functions lists what is in those samples more often than in "
+                        "the others: slow_percent against other_percent. Samples count time, also while waiting" } };
+      if (! in_slow) out ["note"] = frames_j.value ("slow", 0) ? "Slow frames came, but no sample fell in them: lower interval_ms, or sample longer"
+                                                               : "No frame took longer than slow_ms while sampling";
+    }
+    else
+    {
+      std::vector <std::pair <string, std::pair <int, int>>> top (functions.begin (), functions.end ());
+      std::stable_sort (top.begin (), top.end (), [](auto& x, auto& y) { return x.second.second > y.second.second; });
+      for (size_t i = 0; i < top.size () && i < 25; ++i)
+        fn.push_back ({ { "function", top [i].first }, { "self", top [i].second.first }, { "total", top [i].second.second } });
+
+      out = { { "samples", taken }, { "seconds", seconds }, { "threads", list }, { "all_samples", total }, { "functions", fn },
+              { "note", "Samples count time, also while waiting. Use cpu_percent to tell working from waiting" } };
+    }
   }
 
   if (symbols == "server")     out ["symbols"] = walker.symbol_report ();
   else if (! walker.symbols ()) out ["symbols"] = "No matching PDB next to Special K: its functions have no names";
   const json code = walker.code_report ();
   if (! code.is_null ())       out ["code_outside_modules"] = code;
+  if (! guard.on)              out ["unguarded"] = "If sk-mcp were killed while it paused a thread, the thread would stay paused: " + guard.why;
   if (! r.x64)             out ["warning"] = "32-bit stacks can be incomplete, or have frames that are not real. Who waits for whom is mostly unknown: no deadlock shown does not mean that there is none";
   return out;
 }

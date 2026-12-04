@@ -12,6 +12,7 @@ the game is hung, if it was attached before, or its bridge can still be reached.
 | It hangs | Once, without arguments. Look at the thread with `window` first, then at whom it `waits_for` |
 | It hangs at the start, or for a moment | Several times, some time apart: the same stack twice is where it stays |
 | It stutters, or uses too much CPU time | `samples` 200, `interval_ms` 10, while it happens |
+| It stutters now and then | `slow_ms` (e.g. 25 at 60 FPS) and `seconds` 10, while it happens: only what threads did in slow frames |
 | Is Special K involved? | `filter` with `SpecialK` (or the DLL's name) |
 
 - Special K's functions have names and lines if the PDB of exactly that build is next to its DLL; otherwise the result says so.
@@ -30,7 +31,14 @@ the game is hung, if it was attached before, or its bridge can still be reached.
   (SRW locks)**, and not much about 32-bit games.
 - Samples count time, also while a thread waits. `cpu_percent` tells working from waiting. `functions` counts all shown threads together.
 - Each thread is paused while its registers and up to 128 KB of its stack are copied (how long was not measured). If sk-mcp is
-  killed in just that moment, the thread stays paused.
+  killed in just that moment, the game's bridge resumes the thread: before pausing anything, sk-mcp has it note how often each
+  thread is suspended, and a thread of the bridge that is never paused watches sk-mcp's process. With a bridge from before 0.9.0,
+  or none, `unguarded` in the result says that this is not so.
+- `slow_ms` samples for `seconds` (default 10, at most 60; `interval_ms` default 2) while the bridge records when each frame began,
+  and keeps only the samples taken in frames longer than `slow_ms` (a frame still going at the end counts too). `slow_frames` lists the
+  longest, `stacks` per thread are of those samples only, and `functions` compares: `slow_percent` of the samples in slow frames have
+  the function in their stack, against `other_percent` of the others. What is high in the first and low in the second is what
+  slow frames do differently. A frame's start is known to about half a millisecond.
 - **Code made while running** (JIT), outside every module, is asked of the game's bridge, once per function and in one batch per stack:
   - 64-bit: the unwind data the code's maker registered with Windows (`RtlAddFunctionTable` and the like), so the stack goes on below it.
   - In a game that runs Mono (Unity's Mono games, not IL2CPP), the method's name: `mono!UnityEngine.EventSystems.EventSystem:Update+0xd1`.
@@ -125,7 +133,10 @@ send to whoever can read it.
 | `full` | All of the game's memory | as big as the game's memory; it checks for free space first |
 
 - `threads` keeps only some threads, by id or part of their name. `comment` is stored in the dump; cdb shows it when it opens it.
-- The game is paused while it is written: `paused_ms` says how long.
+- It is written from a snapshot of the game (Windows' `PssCaptureSnapshot`, a copy-on-write clone of its memory): the game is paused
+  only while Windows makes that, a few milliseconds (`paused_ms`), and nothing stays paused if sk-mcp is killed. If no snapshot can be
+  made, the game is paused while the dump is written, and `paused` says so. The clone shows as a second process of the game for a
+  moment; `sk_dump` waits until it is gone.
 - **A dump holds the game's memory**: it can hold names, paths, chat and account tokens. It stays on this machine unless the user sends it.
   Delete it when done.
 - A 32-bit game is dumped by the 64-bit sk-mcp. A `stacks` dump adds each thread's 32-bit stack (up to 1 MB), its 32-bit TEB and the
@@ -166,6 +177,31 @@ they are only counted, by sync interval and flags, with how long they took and w
   `left_in_place` names it; the call then still goes through the bridge, which only passes it on.
 - Starting needs level `full`, as it writes to the game's memory. D3D10, D3D11 and D3D12 only: not D3D9, OpenGL or Vulkan.
 - A game that is already running needs its bridge restarted (restart the game) after an update of sk-devtools, or it says it does not know `trace`.
+
+## Files
+
+`sk_files` records, for `seconds` (default 10, at most 120), which files the game opens and reads, how long each call took, on which
+thread and from where, and which frames were slow meanwhile.
+
+| Question | Do |
+|---|---|
+| Does it stutter because it reads files? | `start`, have the user play where it stutters, `read`: `slow_frames` and what was read in them |
+| What does a load read, and from where? | `start` before the load, `stop` after: `files`, the most time reading first, and `slowest` with callers |
+| Is it Special K or the game? | `caller` of the calls: the first frame outside Windows and Special K |
+
+- It hooks ntdll's `NtCreateFile`, `NtOpenFile` and `NtReadFile` through Special K's own hook functions, so every way of opening or
+  reading a file is seen (`CreateFileW`, `CreateFile2`, `fopen`, `ReadFile`...). Special K hooks `CreateFileW` and `ReadFile` itself, for
+  HID input; those are left alone. A function that something else hooked first is not hooked, and `not_hooked` says so.
+- `stop` and disconnecting disable the hooks; they stay in Special K's list, disabled, until the game closes, as a game thread may be in
+  one. The first `start` takes about 12 MB of the game's memory for the records, kept for later traces.
+- `slow_frames` are over `slow_ms`, default twice the median frame. Each has its opens, reads, bytes and time spent in calls, the five
+  files that took the most time in it, and its first ten calls.
+- `files` are files on disk only; `all` also shows pipes, devices, and handles the game opened before the trace whose file is not known
+  any more. A read of a file opened before the trace is named from its handle, as it is now: `(opened before the trace)`.
+- Paths are as the game passed them: `(relative)` ones are relative to a folder it had open, usually the current one.
+- `ms` is how long the call took in the game's thread. A read that returns at once and finishes later (overlapped) took its time
+  elsewhere. Memory-mapped files are not seen at all, nor reads through `NtReadFileScatter`.
+- Starting needs level `full`, as it changes ntdll's code in the game.
 
 ## Screenshot
 
@@ -215,5 +251,10 @@ real game's hang.
 In NieR: Automata (64-bit, global injection, SK 26.11.26 with its PDB): stacks once, with Special K's names and lines, and sampled while
 the game kept its frame rate; `sk_input` with a key, the middle mouse button and a gamepad button held, next to the game's own mouse
 buttons; and frame times at 144 FPS.
+
+In version 0.9.0, in `memory.ps1` (x64 and 32-bit): slow frames of the app, in which it reads a file and waits, found by `slow_ms`
+with the app's function only in them; the file, its reads and bytes, the slow frames it was read in and the app as caller in
+`sk_files`, and the hooks disabled by `stop` and by a disconnect; dumps from a snapshot; and a thread held paused by sk-mcp resumed by
+the bridge when sk-mcp was killed. Not tested in a real game: `slow_ms`, `sk_files`, and snapshot dumps of a big game.
 
 Not tested: other games (apart from those above), games that protect themselves, and games running as administrator.

@@ -27,6 +27,8 @@ public static class SkTest {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out UIntPtr r);
+  public static bool Answers(IntPtr h) { UIntPtr r; return SendMessageTimeoutW(h, 0, IntPtr.Zero, IntPtr.Zero, 0, 1000, out r) != IntPtr.Zero; }
 }
 '@
 
@@ -67,16 +69,25 @@ Start-Sleep -Seconds 10
 $hwnd = [SkTest]::FindWindowW('skmcptest', [NullString]::Value)
 Check 'game runs' ($hwnd -ne [IntPtr]::Zero)
 $appId = [uint32]0
-[void][SkTest]::GetWindowThreadProcessId($hwnd, [ref] $appId)
+$guiTid = [SkTest]::GetWindowThreadProcessId($hwnd, [ref] $appId)
 $rva = @{}
 Get-Content (Join-Path $Work 'skmcptest.txt') | ForEach-Object { $n, $v = $_ -split '='; $rva[$n] = $v }
 
-function Start-Server([string] $level) {
+function Start-Server([string] $level, [int] $hold = 0) {
   $i = New-Object Diagnostics.ProcessStartInfo (Join-Path $Bin 'sk-mcp.exe'), "--allow ${level}:$exe"
   $i.UseShellExecute = $false; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true; $i.CreateNoWindow = $true
+  if ($hold) { $i.EnvironmentVariables['SK_DEVTOOLS_TEST_HOLD_MS'] = "$hold" } # Keeps each thread that it walks paused that long
   $i.StandardOutputEncoding = [Text.Encoding]::UTF8
   $script:server = [Diagnostics.Process]::Start($i)
   $script:id = 0
+}
+
+function Send-Request([string] $name, [hashtable] $arguments = @{}) { # Without waiting for the answer
+  $script:id++
+  $q = @{ jsonrpc = '2.0'; id = $script:id; method = 'tools/call'; params = @{ name = $name; arguments = $arguments } } | ConvertTo-Json -Depth 10 -Compress
+  $b = [Text.Encoding]::UTF8.GetBytes($q + "`n")
+  $script:server.StandardInput.BaseStream.Write($b, 0, $b.Length)
+  $script:server.StandardInput.BaseStream.Flush()
 }
 
 function Invoke-Tool([string] $name, [hashtable] $arguments = @{}) {
@@ -353,6 +364,18 @@ $r = Invoke-Tool sk_stacks @{ threads = @('test jit'); depth = 40 }
 $jit = ($r.stacks[0].frames -join ' | ')
 if ($x64) { Check 'walks through JIT code' ($jit -match '0x[0-9a-f]+ \(in 0x[0-9a-f]+\)' -and $jit -match 'BaseThreadInitThunk|RtlUserThreadStart' -and $r.code_outside_modules.functions -ge 1 -and -not $r.code_outside_modules.mono) $r }
 else      { Check 'JIT code without unwind data' ($jit -match '\(no module\)' -and $null -ne $r.code_outside_modules) $r }
+Check 'stacks are guarded' ($null -eq $r.unguarded) $r
+
+# Stutter: only what the window's thread did in slow frames, and what is in them more than in others
+[void][SkTest]::PostMessageW($hwnd, 0x800D, [IntPtr]60, [IntPtr]::Zero)
+$r = Invoke-Tool sk_stacks @{ slow_ms = 25; seconds = 3; threads = @("$guiTid"); depth = 40 }
+Check 'slow frames found' (-not $r.failed -and $r.frames.slow -ge 10 -and $r.samples_in_slow_frames -gt 20 -and $r.samples_in_other_frames -gt 20) $r
+$culprit = @($r.functions | Where-Object { $_.slow_percent -ge 70 -and $_.other_percent -le 20 -and $_.function -match '^exe\+' })
+Check 'what is only in slow frames' ($culprit.Count -ge 1) $r.functions
+Check 'stacks of slow frames' (($r.threads[0].stacks[0].frames -join ' ') -match 'Sleep|Delay|ReadFile|exe\+') $r.threads
+Start-Sleep -Seconds 1
+$r = Invoke-Tool sk_stacks @{ seconds = 2 };                               Check 'seconds only with slow_ms' $r.failed $r
+$r = Invoke-Tool sk_stacks @{ slow_ms = 25; samples = 5 };                Check 'slow_ms without samples' $r.failed $r
 
 # Symbols of every module, from the symbol path
 $r = Invoke-Tool sk_stacks @{ symbols = 'server'; depth = 40 }
@@ -367,6 +390,7 @@ $r = Invoke-Tool sk_stacks @{ symbols = 'elsewhere' };                    Check 
 # Dumps
 $r = Invoke-Tool sk_dump @{ comment = 'memory.ps1' }
 Check 'dump' (-not $r.failed -and (Test-Path -LiteralPath $r.file) -and $r.mb -gt 0 -and $r.warning) $r
+Check 'dump of a snapshot' ($null -eq $r.paused) $r
 if (-not $x64) {
   Check 'dump has the 32-bit stacks' ($r.stacks_32bit -ge $main[0].threads.Count -and (Test-Path -LiteralPath $r.x86_script)) $r
   if ((Get-Command cdb -ErrorAction SilentlyContinue) -and $r.x86_script) {
@@ -568,6 +592,25 @@ $r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 
 [void](Invoke-Tool sk_attach @{ game = $exe; level = 'full' })
 $r = Invoke-Tool sk_trace @{ action = 'read' };                           Check 'detach ends the trace' (-not $r.failed -and $r.patched.Count -eq 0 -and -not $r.recording) $r
 
+# Files the game reads, and in which frames
+$r = Invoke-Tool sk_files @{ seconds = 30 }
+Check 'file trace' (-not $r.failed -and $r.recording -and $null -eq $r.not_hooked) $r
+[void][SkTest]::PostMessageW($hwnd, 0x800D, [IntPtr]5, [IntPtr]::Zero); Start-Sleep -Seconds 2
+$r = Invoke-Tool sk_files @{ action = 'read'; slow_ms = 25 }
+$dat = @($r.files | Where-Object { $_.file -match 'skmcptest\.dat$' })
+Check 'file read' ($dat.Count -eq 1 -and $dat[0].opens -ge 5 -and $dat[0].reads -ge 5 * 16 -and $dat[0].bytes -ge 5MB) $r.files
+$sf = @($r.slow_frames | Where-Object { ($_.files.file -join ' ') -match 'skmcptest\.dat' })
+Check 'read in slow frames' ($sf.Count -ge 3 -and $sf[0].reads -ge 16) $r.slow_frames
+$c = @($r.slowest | Where-Object { $_.file -match 'skmcptest\.dat' })
+Check 'who read it' ($c.Count -ge 1 -and $c[0].caller -match 'exe\+' -and $c[0].thread -eq $guiTid) $c
+$r = Invoke-Tool sk_files @{ action = 'stop' };                           Check 'file trace stopped' (-not $r.failed -and -not $r.recording) $r
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after the file trace' ($r.frames -gt 2) $r
+[void](Invoke-Tool sk_files @{ seconds = 30 })
+[void](Invoke-Tool sk_detach)
+[void](Invoke-Tool sk_attach @{ game = $exe; level = 'full' })
+$r = Invoke-Tool sk_files @{ action = 'read' };                           Check 'detach ends the file trace' (-not $r.failed -and -not $r.recording) $r
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after that' ($r.frames -gt 2) $r
+
 # Code, which is not writable
 $before = (Read-One "exe+$($rva.unused):u8:4").values -join ','
 $r = Invoke-Tool sk_write @{ writes = @(@{ at = "exe+$($rva.unused)"; type = 'bytes'; value = '90 90 90 90' }) }; Check 'write code' ($r.writes[0].after -eq '90909090') $r
@@ -597,6 +640,19 @@ Check 'kept' ((Read-One "${state}:u32").value -eq 55)
 
 # The frame counter takes as long as asked
 $r = Invoke-Tool sk_frames @{ ms = 2000 };                                Check 'frames takes its time' ($r.seconds -ge 1.95 -and $r.seconds -lt 2.5) $r
+
+# A thread that sk-mcp paused when it was killed: the bridge resumes it
+Stop-Server
+Start-Server full 6000
+[void](Invoke-Tool sk_attach @{ game = $exe; level = 'full' })
+Send-Request sk_stacks @{ threads = @("$guiTid") }
+Start-Sleep -Milliseconds 1500
+Check 'the walk holds the window' (-not [SkTest]::Answers($hwnd))
+$server.Kill(); $server.WaitForExit()
+Start-Sleep -Milliseconds 700
+Check 'resumed after sk-mcp was killed' ([SkTest]::Answers($hwnd))
+Start-Server full
+[void](Invoke-Tool sk_attach @{ game = $exe; level = 'full' })
 
 # The game closes
 [void](Invoke-Tool sk_watch @{ items = @("${state}:u32"); seconds = 60 })

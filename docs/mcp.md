@@ -25,6 +25,7 @@ user's desktop.
 | `sk_dump` | Writes a minidump of the game for cdb or WinDbg; see [diagnose.md](diagnose.md) | memory |
 | `sk_screenshot` | A picture of the game's window as on screen, and in HDR how bright it is; see [diagnose.md](diagnose.md) | observe |
 | `sk_trace` | Records the game's calls to its DXGI swap chain and factory; see [diagnose.md](diagnose.md) | full (to start) |
+| `sk_files` | Records which files the game opens and reads, and in which frames; see [diagnose.md](diagnose.md#files) | full (to start) |
 | `sk_write` | Writes to the game's memory or code | full |
 | `sk_notify` | Shows the player a notification in the game; see [Notifications](#notifications) | observe |
 | `sk_detach` | Disconnects, and puts changed settings and memory back unless told to keep them | none |

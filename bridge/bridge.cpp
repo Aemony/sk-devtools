@@ -23,11 +23,13 @@
 #include <dxgi1_6.h>
 #include <sddl.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <float.h>
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -590,6 +592,112 @@ static json op_run (const json& q)
   return { { "status", r.status }, { "result", r.result } };
 }
 
+// ---- Frame recorder: when each frame was seen, on its own thread, while stacks are sampled or files traced ----
+
+enum { RECORD_STACKS = 1, RECORD_FILES = 2 };
+
+static struct FrameRecorder
+{
+  SRWLOCK                           lock  = SRWLOCK_INIT;
+  HANDLE                            thread = nullptr;
+  DWORD                             tid    = 0;
+  volatile LONG                     stop   = 0;
+  LONG                              owners = 0;            // RECORD_*: who still needs it. Only the bridge's thread changes it
+  LONGLONG                          until  = 0;            // QPC: stops by itself then
+  std::vector <unsigned long long>  stamps;                // QPC when the count was seen to change
+  unsigned long long                missed = 0;            // Frames that came between two looks
+} g_rec;
+
+static DWORD WINAPI record_frames (void*)
+{
+  auto frames = (unsigned long long (__stdcall*)(void))GetProcAddress (g_sk, "SK_GetFramesDrawn");
+  HANDLE timer = CreateWaitableTimerExW (nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  unsigned long long seen = frames ();
+  LARGE_INTEGER      last;   // The last look that still saw the old count: a frame began after it
+  QueryPerformanceCounter (&last);
+  for (;;)
+  {
+    if (timer)
+    {
+      LARGE_INTEGER due;
+      due.QuadPart = -2500;
+      if (SetWaitableTimer (timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject (timer, 5);
+    }
+    else Sleep (1);
+
+    const unsigned long long n = frames ();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter (&now);
+    AcquireSRWLockExclusive (&g_rec.lock);
+    if (n != seen)
+    {
+      // The game's work right after Present belongs to the new frame: the boundary is the look before
+      if (g_rec.stamps.size () < (1u << 20)) g_rec.stamps.push_back ((unsigned long long)last.QuadPart);
+      if (n - seen > 1) g_rec.missed += n - seen - 1;
+      seen = n;
+    }
+    last = now;
+    const bool done = g_rec.stop || now.QuadPart >= g_rec.until;
+    ReleaseSRWLockExclusive (&g_rec.lock);
+    if (done) break;
+  }
+  if (timer) CloseHandle (timer);
+  return 0;
+}
+
+// From the bridge's thread only
+static void record_end (void)
+{
+  if (! g_rec.thread) return;
+  InterlockedExchange (&g_rec.stop, 1);
+  WaitForSingleObject (g_rec.thread, INFINITE);
+  CloseHandle (g_rec.thread);
+  g_rec.thread = nullptr;
+  g_rec.tid    = 0;
+}
+
+static bool record_running (void) { return g_rec.thread && WaitForSingleObject (g_rec.thread, 0) == WAIT_TIMEOUT; }
+
+static void record_start (LONG owner, int ms)
+{
+  if (! GetProcAddress (g_sk, "SK_GetFramesDrawn")) throw Error { "This Special K does not export SK_GetFramesDrawn" };
+  LARGE_INTEGER now, f;
+  QueryPerformanceCounter   (&now);
+  QueryPerformanceFrequency (&f);
+  const LONGLONG until = now.QuadPart + (LONGLONG)ms * f.QuadPart / 1000;
+
+  if (record_running ())
+  {
+    AcquireSRWLockExclusive (&g_rec.lock);
+    g_rec.until  = std::max (g_rec.until, until);
+    g_rec.owners |= owner;
+    ReleaseSRWLockExclusive (&g_rec.lock);
+    return;
+  }
+  record_end ();
+  g_rec.stamps.clear ();
+  g_rec.stamps.reserve (1 << 14);
+  g_rec.missed = 0;
+  g_rec.stop   = 0;
+  g_rec.until  = until;
+  g_rec.owners = owner;
+  g_rec.thread = CreateThread (nullptr, 0, record_frames, nullptr, 0, &g_rec.tid);
+  if (! g_rec.thread) throw Error { "Could not start a thread" };
+}
+
+// What was recorded so far; stops when nobody needs it any more
+static std::vector <unsigned long long> record_take (LONG owner, bool done, unsigned long long* missed)
+{
+  AcquireSRWLockExclusive (&g_rec.lock);
+  std::vector <unsigned long long> s = g_rec.stamps;
+  if (missed) *missed = g_rec.missed;
+  if (done) g_rec.owners &= ~owner;
+  const bool nobody = g_rec.owners == 0;
+  ReleaseSRWLockExclusive (&g_rec.lock);
+  if (done && nobody) record_end ();
+  return s;
+}
+
 static json op_frames (const json& q)
 {
   auto frames = (unsigned long long (__stdcall*)(void))GetProcAddress (g_sk, "SK_GetFramesDrawn");
@@ -597,6 +705,27 @@ static json op_frames (const json& q)
 
   // Only the count: a watch asks for it a few times a second, to tell whether the game still draws
   if (q.value ("now", false)) return { { "frames_drawn", frames () } };
+
+  // When each frame was seen, in QPC units, recorded on another thread while sk-mcp samples stacks
+  if (q.contains ("record"))
+  {
+    const std::string what = q.value ("record", "");
+    if (what == "start")
+    {
+      record_start (RECORD_STACKS, std::clamp (q.value ("ms", 10000), 100, 130000));
+      return { { "recording", true } };
+    }
+    if (what == "stop")
+    {
+      unsigned long long missed = 0;
+      LARGE_INTEGER f, now;
+      QueryPerformanceFrequency (&f);
+      QueryPerformanceCounter   (&now);
+      return { { "stamps", record_take (RECORD_STACKS, true, &missed) }, { "missed", missed }, { "frequency", f.QuadPart },
+               { "now", now.QuadPart } };
+    }
+    throw Error { "record must be start or stop" };
+  }
 
   const int  ms    = std::clamp (q.value ("ms", 1000), 100, 10000);
   const bool times = q.value ("times", false);
@@ -836,6 +965,8 @@ static json op_keep (const json&)
 
 #include "trace.inl"
 #include "code.inl"
+#include "guard.inl"
+#include "io.inl"
 
 static json execute (const json& q)
 {
@@ -854,6 +985,8 @@ static json execute (const json& q)
   if (op == "notify")   return op_notify   (q);
   if (op == "trace")    return op_trace    (q);
   if (op == "code")     return op_code     (q);
+  if (op == "guard")    return op_guard    (q);
+  if (op == "files")    return op_files    (q);
 
   throw Error { "Unknown operation " + op };
 }
@@ -889,6 +1022,9 @@ static void undo_on_disconnect (void)
   if (! memory.empty ()) audit ("memory undone on disconnect: " + dump (memory));
 
   if (! g_trace_slots.empty ()) audit ("trace undone on disconnect: " + dump (trace_unpatch ()));
+
+  if (g_io.hooked) { io_unhook (); audit ("file trace undone on disconnect"); }
+  record_end ();
 }
 
 static void undo_guarded (void)
@@ -932,6 +1068,7 @@ static void serve (void)
 
     // Reads that are repeated often (a watch's, a stack walk's) are only logged when they fail. Never anything that changes something
     const bool quiet = (request.find ("\"op\":\"get\"")    != std::string::npos || request.find ("\"op\":\"code\"") != std::string::npos ||
+                        request.find ("\"op\":\"guard\"") != std::string::npos ||
                         request.find ("\"op\":\"frames\"") != std::string::npos) &&
                        request.find ("\"quiet\":true") != std::string::npos &&
                        reply.find   ("\"ok\":true")  != std::string::npos;

@@ -11,12 +11,14 @@ struct DumpFilter
   size_t                                 next = 0;
   int                                    stacks = 0;
   std::vector <std::pair <DWORD, u64>>   contexts; // Thread, and where WOW64 saved its 32-bit registers
+  bool                                   snapshot = false;
 };
 
 static BOOL CALLBACK dump_callback (PVOID p, const PMINIDUMP_CALLBACK_INPUT in, PMINIDUMP_CALLBACK_OUTPUT out)
 {
   DumpFilter& f = *(DumpFilter *)p;
   if (in->CallbackType == IncludeThreadCallback) return f.threads.empty () || f.threads.count (in->IncludeThread.ThreadId);
+  if (in->CallbackType == IsProcessSnapshotCallback) { if (f.snapshot) out->Status = S_FALSE; return TRUE; }
   if (in->CallbackType == MemoryCallback)
   {
     if (f.next >= f.memory.size ()) return FALSE;
@@ -85,9 +87,11 @@ static json tool_dump (const json& a)
   const string kind = a.value ("kind", "stacks");
   if (kind != "stacks" && kind != "full") throw Error { "kind must be stacks or full" };
 
-  HANDLE p = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, FALSE, g_game.pid);
-  bool   handles = p != nullptr;
-  if (! p) p = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, g_game.pid);
+  // PROCESS_CREATE_PROCESS: for a snapshot (a copy-on-write clone of its memory), so that the game is paused only while that is made
+  HANDLE p = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE | PROCESS_CREATE_PROCESS, FALSE, g_game.pid);
+  bool   handles = p != nullptr, can_clone = p != nullptr;
+  if (! p) p = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, FALSE, g_game.pid);
+  if (! p) { handles = false; p = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, g_game.pid); }
   if (! p) throw Error { "The game cannot be opened for reading" };
   struct Closer { HANDLE h; ~Closer () { CloseHandle (h); } } closer { p };
 
@@ -147,17 +151,58 @@ static json tool_dump (const json& a)
   MINIDUMP_USER_STREAM_INFORMATION streams = { 1, &stream };
   MINIDUMP_CALLBACK_INFORMATION    cb      = { dump_callback, &filter };
 
+  // A snapshot pauses the game only while Windows makes it, in one call: nothing stays paused if sk-mcp is killed. Without
+  // one, dbghelp pauses every thread while it writes
   LARGE_INTEGER t0, t1, fq;
   QueryPerformanceFrequency (&fq);
   QueryPerformanceCounter (&t0);
+  HPSS snap = nullptr;
+  if (can_clone)
+  {
+    DWORD flags = PSS_CAPTURE_VA_CLONE | PSS_CAPTURE_THREADS | PSS_CAPTURE_THREAD_CONTEXT | PSS_CAPTURE_THREAD_CONTEXT_EXTENDED |
+                  PSS_CREATE_BREAKAWAY | PSS_CREATE_BREAKAWAY_OPTIONAL | PSS_CREATE_USE_VM_ALLOCATIONS;
+    if (handles) flags |= PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_NAME_INFORMATION | PSS_CAPTURE_HANDLE_BASIC_INFORMATION |
+                          PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION | PSS_CAPTURE_HANDLE_TRACE;
+    if (PssCaptureSnapshot (p, (PSS_CAPTURE_FLAGS)flags, CONTEXT_ALL, &snap) != ERROR_SUCCESS) snap = nullptr;
+    QueryPerformanceCounter (&t1);
+  }
+
+  // The clone is a process with the game's name, which Windows ends after the snapshot is freed, but not at once: wait for that, so
+  // that nothing finds two of the game afterwards
+  auto free_snapshot = [&]
+  {
+    HANDLE clone = nullptr;
+    PSS_VA_CLONE_INFORMATION vi = { };
+    if (PssQuerySnapshot (snap, PSS_QUERY_VA_CLONE_INFORMATION, &vi, sizeof (vi)) == ERROR_SUCCESS && vi.VaCloneHandle)
+      DuplicateHandle (GetCurrentProcess (), vi.VaCloneHandle, GetCurrentProcess (), &clone, SYNCHRONIZE, FALSE, 0);
+    PssFreeSnapshot (GetCurrentProcess (), snap);
+    snap = nullptr;
+    if (clone) { WaitForSingleObject (clone, 5000); CloseHandle (clone); }
+  };
   BOOL  ok;
   DWORD err;
   {
     std::lock_guard <std::recursive_mutex> only_one (g_dbghelp);
-    ok  = MiniDumpWriteDump (p, g_game.pid, f, type, nullptr, &streams, &cb);
+    filter.snapshot = snap != nullptr;
+    ok  = MiniDumpWriteDump (snap ? (HANDLE)snap : p, g_game.pid, f, type, nullptr, &streams, &cb);
     err = GetLastError ();
+    if (! ok && snap)
+    {
+      // Without the snapshot then
+      free_snapshot ();
+      filter.snapshot = false;
+      filter.next     = 0;
+      LARGE_INTEGER zero = { };
+      SetFilePointerEx (f, zero, nullptr, FILE_BEGIN);
+      SetEndOfFile (f);
+      QueryPerformanceCounter (&t0);
+      ok  = MiniDumpWriteDump (p, g_game.pid, f, type, nullptr, &streams, &cb);
+      err = GetLastError ();
+    }
   }
-  QueryPerformanceCounter (&t1);
+  const bool snapshot = snap != nullptr;
+  if (snap) free_snapshot ();
+  else      QueryPerformanceCounter (&t1);
 
   LARGE_INTEGER size = { };
   GetFileSizeEx (f, &size);
@@ -173,6 +218,7 @@ static json tool_dump (const json& a)
                { "open_with", "cdb -z \"" + utf8 (file) + "\" (or WinDbg); then ~*k for all stacks" } };
   if (! chosen.empty ())                             out ["threads"] = chosen;
   if (! handles)                                     out ["note"]    = "Without handle data: the game's handles could not be duplicated";
+  if (! snapshot)                                    out ["paused"]  = "Without a snapshot of the game: it was paused while the dump was written";
   if (wow64)                                         out ["wow64"]   = kind == "full"
     ? "A 32-bit game dumped by a 64-bit program: in cdb, .effmach x86 (or !wow64exts.sw) shows its 32-bit stacks"
     : "A 32-bit game dumped by a 64-bit program: in cdb, .effmach x86 alone does not find its 32-bit registers; open it with the x86_script, "
@@ -201,6 +247,68 @@ static json tool_dump (const json& a)
   out ["warning"] = "The dump holds the game's memory, which can include personal data such as names, paths and account tokens. Keep it to yourself; "
                     "delete it when done";
   return out;
+}
+
+// ---- Files the game opens and reads ----------------------------------------------------
+
+static json tool_files (const json& a)
+{
+  const string action = a.value ("action", "start");
+  if (action != "start" && action != "read" && action != "stop") throw Error { "action must be start, read or stop" };
+  require (action == "start" ? FULL : OBSERVE, "Tracing files, which hooks three functions of ntdll for a while,");
+
+  json q = { { "op", "files" }, { "action", action } };
+  if (a.contains ("seconds")) q ["seconds"] = std::clamp (a ["seconds"].get <double> (), .1, 120.);
+  if (a.contains ("slow_ms")) q ["slow_ms"] = std::clamp (a ["slow_ms"].get <double> (), 1., 10000.);
+  q ["limit"] = std::clamp (a.value ("limit", 30), 1, 500);
+  q ["all"]   = a.value ("all", false);
+
+  json r;
+  try { r = ask_bridge (q, 30000); }
+  catch (const Error& e)
+  {
+    if (e.text.find ("Unknown operation") == 0) throw Error { "The game's bridge is older than this tool: restart the game to load the new one" };
+    throw;
+  }
+
+  // Who called, by name: the first frame outside Windows' own modules and Special K, and the whole stack
+  Reader reader_of_game; // Before the walker, which keeps a reference to it
+  std::unique_ptr <Walker> walker;
+  if (g_game.level >= MEMORY)
+  {
+    reader_of_game = reader ();
+    walker = std::make_unique <Walker> (reader_of_game);
+  }
+  std::map <DWORD, string> threads;
+  auto name_call = [&](json& e)
+  {
+    const DWORD tid = e.value ("thread", 0u);
+    if (! threads.count (tid)) threads [tid] = ThreadInfo::name_of (tid);
+    if (! threads [tid].empty ()) e ["thread_name"] = threads [tid];
+    if (! e.contains ("stack")) return;
+    json named = json::array ();
+    string caller;
+    for (auto& x : e ["stack"])
+    {
+      const u64 at = x.get <u64> ();
+      const string n = walker ? walker->name (at, false) : hex_text (at);
+      if (caller.empty () && walker && ! walker->in_system (at)) caller = n;
+      named.push_back (n);
+    }
+    if (! caller.empty ()) e ["caller"] = caller;
+    e ["stack"] = named;
+  };
+  if (r.contains ("slowest"))     for (auto& e : r ["slowest"]) name_call (e);
+  if (r.contains ("slow_frames")) for (auto& s : r ["slow_frames"]) for (auto& e : s ["calls"]) name_call (e);
+
+  if (action == "start")
+    r ["note"] = "Recording in the game. Have the user do what stutters or loads slowly, then read or stop. Stop disables the hooks; so "
+                 "does sk_detach";
+  else
+    r ["about"] = "files: what was opened and read, the most time reading first. slow_frames: frames over slow_ms (default twice the "
+                  "median) with what was opened and read in them. Memory-mapped files are not seen. ms is how long the call took in the "
+                  "game's thread; a read that returned at once (asynchronous) took its time elsewhere";
+  return r;
 }
 
 // ---- Config --------------------------------------------------------------------------

@@ -17,7 +17,9 @@ Paths are relative to the repository root, two folders above this file. Read `CL
    `x86_script` it returns (`cdb -z <dump> -cf <script>`).
    A hang that comes now and then: `sk_watch` with `hang` and a long `seconds`, while the user plays; it dumps by itself, and `read` lists the
    dumps. Choose `hang` `seconds` above the longest loading screen.
-5. Stutter: `sk_frames` with `times`, then `sk_stacks` with samples, both while it happens. Waiting is not working: see `cpu_percent`.
+5. Stutter: `sk_frames` with `times`, then `sk_stacks` with `slow_ms` (a bit above the normal frame time) while it happens: `functions`
+   says what slow frames do that others do not. Waiting is not working: see `cpu_percent`. If they read files, or loading is slow:
+   `sk_files` (level `full`) while it happens, and look at `slow_frames` and `slowest`.
 6. Input: `sk_input`, with the game's own state in `items` if it is known.
 7. Something else in the game (an overlay, a mod) may be involved: `sk_hooks`, and compare its owners' functions with Special K's.
    Swap chain, fullscreen or HDR trouble: `sk_trace` (level `full`) while the user does what goes wrong, and `sk_screenshot` for what it looks

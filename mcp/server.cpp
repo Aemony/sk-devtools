@@ -12,6 +12,7 @@
 
 #include <windows.h>
 #include <tlhelp32.h>
+#include <processsnapshot.h>
 #include <psapi.h>
 #include <dxgi1_6.h>
 #include <d3d11.h>
@@ -56,7 +57,7 @@ using json = nlohmann::json;
 using std::string;
 using std::wstring;
 
-static const char* VERSION  = "0.8.0"; // Same as .claude-plugin/plugin.json
+static const char* VERSION  = "0.9.0"; // Same as .claude-plugin/plugin.json
 static const int   PROTOCOL = 2;       // Must match bridge/bridge.cpp
 
 struct Error { string text; };
@@ -689,7 +690,10 @@ static json tool_attach (const json& a)
       for (int i = 0; i < 30 && (c = connect ()) == NO_PIPE && code == 0; ++i) Sleep (100);
     }
 
-    if (c == BUSY)      throw Error { "Another assistant or tool is connected to this game's bridge" };
+    // Right after a client left, the bridge may still be putting back what it changed (hooks): only then is the pipe free
+    for (int i = 0; i < 30 && c == BUSY; ++i) { Sleep (100); c = connect (); }
+
+    if (c == BUSY)     throw Error { "Another assistant or tool is connected to this game's bridge" };
     if (c == REFUSED)   throw Error { "The bridge refused the connection. If the game runs as administrator, so must this" };
     if (c == NO_PIPE)   throw Error { "Could not attach (exit code " + std::to_string (code) + "): " + text };
   }
@@ -1241,9 +1245,12 @@ static const std::vector <Tool>& tools (void)
 
     { "sk_stacks", "What the game's threads are doing: stacks, with names of Special K's functions if its PDB is next to it, and who waits for whom. "
                    "Once (hangs, deadlocks), or sampled over a time (stutter, high CPU use). Also works while the game is hung. Pauses each "
-                   "thread for a moment. Code that Mono compiled (Unity's Mono games) is named mono!Class:Method. Needs level memory.",
+                   "thread for a moment. Code that Mono compiled (Unity's Mono games) is named mono!Class:Method. With slow_ms: only what "
+                   "threads did during frames that took longer (stutter), and which functions are in them more than in other frames. Needs level memory.",
       { { "samples",     d (I, "Default 1. With more: up to 2000, and at most 20 seconds in all") },
-        { "interval_ms", d (I, "Between samples. Default 10") },
+        { "interval_ms", d (I, "Between samples. Default 10; with slow_ms 2") },
+        { "slow_ms",     d ({ { "type", "number" } }, "Samples for seconds and keeps only the samples taken during frames longer than this, e.g. 25 at 60 FPS") },
+        { "seconds",     d ({ { "type", "number" } }, "With slow_ms: how long to sample, 1 to 60, default 10") },
         { "threads",     d (names, "Ids, or parts of names. Default: all, or when sampling the busy ones and the one of the window") },
         { "filter",      d (S, "Only stacks or threads with this text") },
         { "depth",       d (I, "Frames, default 24") },
@@ -1321,6 +1328,15 @@ static const std::vector <Tool>& tools (void)
         { "seconds", d ({ { "type", "number" } }, "start: how long to record, default 10, at most 300") },
         { "from",    d (I, "read, stop: first event") },
         { "limit",   d (I, "read, stop: events, default 200") } }, { }, false, tool_trace },
+
+    { "sk_files", "Records which files the game opens and reads, how long each call took, by which thread and caller, and which "
+                  "frames were slow meanwhile: for stutter and slow loading. Hooks ntdll's NtCreateFile, NtOpenFile and NtReadFile until "
+                  "stop or sk_detach. start needs level full.",
+      { { "action",  d ({ { "type", "string" }, { "enum", { "start", "read", "stop" } } }, "Default start, which ends an earlier one") },
+        { "seconds", d ({ { "type", "number" } }, "start: how long to record, default 10, at most 120") },
+        { "slow_ms", d ({ { "type", "number" } }, "read, stop: frames longer than this are slow. Default twice the median frame") },
+        { "all",     d (B, "read, stop: also pipes, devices and handles whose file is not known. Default only files on disk") },
+        { "limit",   d (I, "read, stop: files and slowest calls, default 30") } }, { }, false, tool_files },
 
     { "sk_screenshot", "A picture of the game's window as it is on the screen (with overlays), and on an HDR monitor how bright it is in "
                        "nits: average, peak, how much is above SDR white or the display's maximum, and outside Rec.709. Captures the "

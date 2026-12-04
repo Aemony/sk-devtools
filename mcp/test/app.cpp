@@ -35,6 +35,22 @@ __declspec (noinline) unsigned long long read_big (void) { return g_big; } // Ha
 __declspec (noinline) int state_twice (int n) { return (g_state << 1) ^ (n + 0x1234); }
 __declspec (noinline) int never_called (int n) { for (int i = 0; i < n; ++i) g_counter += i * 7; return g_counter; }
 
+// For slow frames: reads a file, then waits, on the window's thread. sk_stacks with slow_ms and sk_files should find it
+static volatile int g_slow_left = 0;
+__declspec (noinline) void slow_part (void)
+{
+  static char buffer [65536];
+  HANDLE f = CreateFileW (L"skmcptest.dat", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (f != INVALID_HANDLE_VALUE)
+  {
+    DWORD n;
+    while (ReadFile (f, buffer, sizeof (buffer), &n, nullptr) && n) g_counter += buffer [n - 1];
+    CloseHandle (f);
+  }
+  Sleep (40);
+  g_counter += 1;   // Not a tail call: its frame must stay on the stack during the wait
+}
+
 static void write_addresses (const wchar_t* file)
 {
   FILE* f = _wfopen (file, L"w");
@@ -49,6 +65,7 @@ static void write_addresses (const wchar_t* file)
   put ("unused",   (void *)&never_called);
   put ("rex",      (void *)&read_big);
   put ("main",     (void *)&wWinMain);
+  put ("slow",     (void *)&slow_part);
   fclose (f);
 }
 
@@ -226,6 +243,7 @@ static LRESULT CALLBACK proc (HWND h, UINT m, WPARAM w, LPARAM l)
   if (m == WM_APP + 8) { LoadLibraryA ("msimg32.dll"); return 0; }
   if (m == WM_APP + 9) { CreateThread (nullptr, 0, hold_loader_lock, nullptr, 0, nullptr); return 0; }
   if (m == WM_APP + 12) { CreateThread (nullptr, 0, jit_thread, nullptr, 0, nullptr); return 0; }
+  if (m == WM_APP + 13) { g_slow_left = (int)w; return 0; }   // That many slow frames, every eighth frame
   if (m == WM_DESTROY) PostQuitMessage (0);
   return DefWindowProcW (h, m, w, l);
 }
@@ -234,6 +252,9 @@ int WINAPI wWinMain (HINSTANCE instance, HINSTANCE, LPWSTR line, int)
 {
   if (wcsstr (line, L"--addresses")) { write_addresses (L"other.txt"); return 0; }
   write_addresses (L"skmcptest.txt");
+
+  // 1 MB that slow frames read
+  if (FILE* f = _wfopen (L"skmcptest.dat", L"wb")) { static char mb [1 << 20]; mb [0] = 1; fwrite (mb, 1, sizeof (mb), f); fclose (f); }
 
   WNDCLASSW wc = { };
   wc.lpfnWndProc   = proc;
@@ -286,6 +307,9 @@ int WINAPI wWinMain (HINSTANCE instance, HINSTANCE, LPWSTR line, int)
     if (buffer) buffer->Release ();
 
     chain->Present (0, 0);
+
+    static unsigned frame = 0;
+    if (g_slow_left > 0 && ++frame % 8 == 0) { --g_slow_left; slow_part (); }
 
     // The compiler must not know better than to read it
     g_counter += 1 + (state_is (3) & 1) + (state_twice (2) & 1) + (int)(read_big () & 1);
