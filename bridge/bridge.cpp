@@ -22,6 +22,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <sddl.h>
+#include <psapi.h>
 #include <float.h>
 #include <stdio.h>
 #include <string.h>
@@ -594,6 +595,9 @@ static json op_frames (const json& q)
   auto frames = (unsigned long long (__stdcall*)(void))GetProcAddress (g_sk, "SK_GetFramesDrawn");
   if (! frames) throw Error { "This Special K does not export SK_GetFramesDrawn" };
 
+  // Only the count: a watch asks for it a few times a second, to tell whether the game still draws
+  if (q.value ("now", false)) return { { "frames_drawn", frames () } };
+
   const int  ms    = std::clamp (q.value ("ms", 1000), 100, 10000);
   const bool times = q.value ("times", false);
 
@@ -831,6 +835,7 @@ static json op_keep (const json&)
 }
 
 #include "trace.inl"
+#include "code.inl"
 
 static json execute (const json& q)
 {
@@ -848,6 +853,7 @@ static json execute (const json& q)
   if (op == "unpoke")   return op_unpoke   (q);
   if (op == "notify")   return op_notify   (q);
   if (op == "trace")    return op_trace    (q);
+  if (op == "code")     return op_code     (q);
 
   throw Error { "Unknown operation " + op };
 }
@@ -924,8 +930,10 @@ static void serve (void)
 
     ReleaseSRWLockExclusive (&g_lock);
 
-    // Reads that a watch repeats many times a second are only logged when they fail. Never anything that changes something
-    const bool quiet = request.find ("\"op\":\"get\"") != std::string::npos && request.find ("\"quiet\":true") != std::string::npos &&
+    // Reads that are repeated often (a watch's, a stack walk's) are only logged when they fail. Never anything that changes something
+    const bool quiet = (request.find ("\"op\":\"get\"")    != std::string::npos || request.find ("\"op\":\"code\"") != std::string::npos ||
+                        request.find ("\"op\":\"frames\"") != std::string::npos) &&
+                       request.find ("\"quiet\":true") != std::string::npos &&
                        reply.find   ("\"ok\":true")  != std::string::npos;
     if (! quiet) audit (request + " -> " + (reply.size () > 600 ? reply.substr (0, 600) + "..." : reply));
 

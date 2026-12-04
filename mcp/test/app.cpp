@@ -156,6 +156,37 @@ static DWORD WINAPI hold_loader_lock (void*)
   return 0;
 }
 
+// For sk_stacks: code made while running, as a JIT compiler (Mono) makes it, with unwind data for Windows (64-bit). It
+// calls jit_wait, so a stack walk has to go through it to reach the thread's start
+__declspec (noinline) static void jit_wait (void) { for (int i = 0; i < 200; ++i) Sleep (100); }
+
+static DWORD WINAPI jit_thread (void*)
+{
+  SetThreadDescription (GetCurrentThread (), L"test jit");
+  BYTE* code = (BYTE *)VirtualAlloc (nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+  if (! code) return 1;
+  void* target = (void *)&jit_wait;
+#ifdef _WIN64
+  // sub rsp, 28h; mov rax, jit_wait; call rax; add rsp, 28h; ret
+  const BYTE body [] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+  memcpy (code, body, sizeof (body));
+  memcpy (code + 6, &target, 8);
+  // Version 1, prolog of 4 bytes, one code: at 4, a small allocation of 28h; padded to two codes
+  const BYTE unwind [] = { 0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00 };
+  memcpy (code + 64, unwind, sizeof (unwind));
+  static RUNTIME_FUNCTION f = { 0, sizeof (body), 64 };
+  RtlAddFunctionTable (&f, 1, (DWORD64)code);
+#else
+  // push ebp; mov ebp, esp; mov eax, jit_wait; call eax; pop ebp; ret
+  const BYTE body [] = { 0x55, 0x8B, 0xEC, 0xB8, 0,0,0,0, 0xFF, 0xD0, 0x5D, 0xC3 };
+  memcpy (code, body, sizeof (body));
+  memcpy (code + 4, &target, 4);
+#endif
+  FlushInstructionCache (GetCurrentProcess (), code, 4096);
+  ((void (*)(void))code) ();
+  return 0;
+}
+
 static IDXGISwapChain* g_chain; // For calls that sk_trace should see
 
 static LRESULT CALLBACK proc (HWND h, UINT m, WPARAM w, LPARAM l)
@@ -194,6 +225,7 @@ static LRESULT CALLBACK proc (HWND h, UINT m, WPARAM w, LPARAM l)
   if (m == WM_APP + 7) { plant_hooks (); return 0; }
   if (m == WM_APP + 8) { LoadLibraryA ("msimg32.dll"); return 0; }
   if (m == WM_APP + 9) { CreateThread (nullptr, 0, hold_loader_lock, nullptr, 0, nullptr); return 0; }
+  if (m == WM_APP + 12) { CreateThread (nullptr, 0, jit_thread, nullptr, 0, nullptr); return 0; }
   if (m == WM_DESTROY) PostQuitMessage (0);
   return DefWindowProcW (h, m, w, l);
 }

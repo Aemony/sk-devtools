@@ -33,6 +33,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,7 +56,7 @@ using json = nlohmann::json;
 using std::string;
 using std::wstring;
 
-static const char* VERSION  = "0.7.0"; // Same as .claude-plugin/plugin.json
+static const char* VERSION  = "0.8.0"; // Same as .claude-plugin/plugin.json
 static const int   PROTOCOL = 2;       // Must match bridge/bridge.cpp
 
 struct Error { string text; };
@@ -398,6 +399,9 @@ static Game g_game;
 // Background threads also talk to the bridge. They only hold this for one exchange, and never
 // end the connection themselves: forgetting the game waits for those threads.
 static CRITICAL_SECTION g_pipe_lock;
+
+// dbghelp is single-threaded: stack walks and dumps, which a watch can write from its own thread
+static std::recursive_mutex g_dbghelp;
 
 struct PipeLock { PipeLock () { EnterCriticalSection (&g_pipe_lock); } ~PipeLock () { LeaveCriticalSection (&g_pipe_lock); } };
 
@@ -1211,8 +1215,9 @@ static const std::vector <Tool>& tools (void)
         { "limit",      d (I, "Default 40") } }, { "groups" }, true, tool_diff },
 
     { "sk_watch", "Records in the background when values in the game's memory, or Special K's console variables, change. Marks tell parts of "
-                  "it apart, e.g. capped and uncapped: mark, or keys for the user to press. Prefer summary to reading all events. Needs level "
-                  "memory, or observe for variables alone.",
+                  "it apart, e.g. capped and uncapped: mark, or keys for the user to press. With hang, writes a dump (as sk_dump) when the game "
+                  "stops drawing or its window stops answering, for hangs that are hard to catch by hand. Prefer summary to reading all "
+                  "events. Needs level memory, or observe for variables alone.",
       { { "action",      d ({ { "type", "string" }, { "enum", { "start", "read", "stop", "mark", "save" } } },
                             "Default start, which ends an earlier one. save: writes a CSV file, and returns its path") },
         { "summary",     d (B, "read, stop: instead of events, per mark: least, most and average (by time), changes, seconds at each value, fastest change per second") },
@@ -1220,6 +1225,11 @@ static const std::vector <Tool>& tools (void)
         { "keys",        d ({ { "type", "object" } }, "start: keys that mark, as in sk_capture, and their labels") },
         { "items",       d (names, "start: up to 64, as in sk_read") },
         { "variables",   d (names, "start: up to 32 of Special K's console variables, e.g. FPS.Target; read through the bridge, at most every 50 ms") },
+        { "hang",        d ({ { "type", "object" }, { "properties", {
+                            { "seconds", d (I, "No frame, or no answer from the window, for this long: default 5, 1 to 120") },
+                            { "kind",    d ({ { "type", "string" }, { "enum", { "stacks", "full" } } }, "Of dump, as in sk_dump. Default stacks") },
+                            { "dumps",   d (I, "At most, one per hang: default 1, up to 3") } } } },
+                            "start: write a dump when the game hangs. Needs level memory. read lists hangs, with the dumps' files") },
         { "seconds",     d (I, "start: default 60, at most 1800") },
         { "interval_ms", d (I, "start: default 10") },
         { "triggers",    d ({ { "type", "array" }, { "items", { { "type", "object" }, { "properties", {
@@ -1231,7 +1241,7 @@ static const std::vector <Tool>& tools (void)
 
     { "sk_stacks", "What the game's threads are doing: stacks, with names of Special K's functions if its PDB is next to it, and who waits for whom. "
                    "Once (hangs, deadlocks), or sampled over a time (stutter, high CPU use). Also works while the game is hung. Pauses each "
-                   "thread for a moment. Needs level memory.",
+                   "thread for a moment. Code that Mono compiled (Unity's Mono games) is named mono!Class:Method. Needs level memory.",
       { { "samples",     d (I, "Default 1. With more: up to 2000, and at most 20 seconds in all") },
         { "interval_ms", d (I, "Between samples. Default 10") },
         { "threads",     d (names, "Ids, or parts of names. Default: all, or when sampling the busy ones and the one of the window") },

@@ -15,6 +15,8 @@ Paths are relative to the repository root, two folders above this file. Read `CL
    `sk_frames` and at what it presents. Frames in Windows without names: `symbols` `server` (it downloads; say so).
    To keep the state for later or for a developer, `sk_dump` (kind `stacks`); tell the user that it holds the game's memory. For a 32-bit game, open it with the
    `x86_script` it returns (`cdb -z <dump> -cf <script>`).
+   A hang that comes now and then: `sk_watch` with `hang` and a long `seconds`, while the user plays; it dumps by itself, and `read` lists the
+   dumps. Choose `hang` `seconds` above the longest loading screen.
 5. Stutter: `sk_frames` with `times`, then `sk_stacks` with samples, both while it happens. Waiting is not working: see `cpu_percent`.
 6. Input: `sk_input`, with the game's own state in `items` if it is known.
 7. Something else in the game (an overlay, a mod) may be involved: `sk_hooks`, and compare its owners' functions with Special K's.

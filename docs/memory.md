@@ -55,6 +55,9 @@ game's own counter did this" is one record. They are read through the bridge, at
 time can be missed. With variables alone, `observe` is enough. If the bridge stops answering, they stop being read, and `read` says why
 in `variables_stopped`; addresses go on.
 
+`hang` writes a dump when the game stops drawing frames or its window stops answering; see
+[diagnose.md](diagnose.md#when-it-hangs). It needs level memory.
+
 Only a module's writable sections are captured (default: the exe's). What is on the heap has to be reached through
 a pointer in there.
 

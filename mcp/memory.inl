@@ -1015,6 +1015,13 @@ struct Watch
   string             vars_error;   // Why they stopped being read
   u64                var_samples = 0;
 
+  // A dump when the game stops drawing, or its window stops answering, for hang_seconds. 0: not watched
+  int                hang_seconds = 0, hang_dumps = 1;
+  string             hang_kind    = "stacks";
+  HANDLE             hang_thread  = nullptr;
+  json               hangs        = json::array ();
+  string             hang_note;   // About what could not be watched
+
   size_t count   (void)     const { return items.size () + vars.size (); }
   string name_of (size_t i) const { return i < items.size () ? items [i].text : vars [i - items.size ()]; }
 };
@@ -1176,11 +1183,101 @@ static DWORD WINAPI watch_thread (void* p)
   return 0;
 }
 
+static json tool_dump (const json& a);   // files.inl
+
+// Watches for a hang while the watch runs: no frame drawn (Special K's count, through the bridge), or the window not
+// answering, for hang_seconds. Then writes a dump, once per hang, at most hang_dumps times. A minimized game may stop
+// drawing, so only its window counts then.
+static DWORD WINAPI hang_thread (void* p)
+{
+  Watch& w = *(Watch *)p;
+  LARGE_INTEGER f, start, now;
+  QueryPerformanceFrequency (&f);
+  QueryPerformanceCounter (&start);
+  auto seconds = [&] { QueryPerformanceCounter (&now); return (double)(now.QuadPart - start.QuadPart) / (double)f.QuadPart; };
+
+  double             frame_at = 0, window_at = 0;   // When frames last moved on, and when the window last answered
+  unsigned long long frames   = 0;
+  bool               counting = true, have = false, hung = false;
+  int                dumps    = 0;
+  HWND               window   = main_window (g_game.pid);
+
+  while (! w.stop && ! w.done)
+  {
+    const double t = seconds ();
+
+    if (counting)
+    {
+      // quiet: not in the bridge's log
+      string data = json ({ { "op", "frames" }, { "now", true }, { "quiet", true } }).dump ();
+      const Exchange e = exchange (&data, 3000);
+      const json     r = e == EXCHANGED ? json::parse (data, nullptr, false) : json ();
+      if (r.is_object () && r.contains ("frames_drawn"))
+      {
+        const unsigned long long n = r ["frames_drawn"].get <unsigned long long> ();
+        if (! have || n != frames) { frames = n; frame_at = t; have = true; }
+      }
+      else
+      {
+        // An older bridge, or none: only the window then
+        counting = false;
+        AcquireSRWLockExclusive (&w.lock);
+        w.hang_note = e == EXCHANGED ? "The game's bridge is from an older sk-devtools (restart the game): frames are not counted, only "
+                                       "whether the window answers"
+                                     : "The bridge did not answer: frames are not counted, only whether the window answers";
+        ReleaseSRWLockExclusive (&w.lock);
+      }
+    }
+
+    if (! IsWindow (window)) window = main_window (g_game.pid);
+    DWORD_PTR answer = 0;
+    if (! window || SendMessageTimeoutW (window, WM_NULL, 0, 0, SMTO_NORMAL, 1000, &answer)) window_at = seconds ();
+    if (window && IsIconic (window)) frame_at = t;
+
+    const double no_frames = have ? t - frame_at : 0, no_answer = seconds () - window_at;
+    string why;
+    char   s [96];
+    if (no_answer >= w.hang_seconds)      { sprintf_s (s, "The window did not answer for %.1f s", no_answer); why = s; }
+    else if (no_frames >= w.hang_seconds) { sprintf_s (s, "No frame was drawn for %.1f s", no_frames);       why = s; }
+
+    if (why.empty ()) hung = false;
+    else if (! hung)
+    {
+      hung = true;
+      json h = { { "why", why } };
+      if (dumps < w.hang_dumps)
+      {
+        ++dumps;
+        try
+        {
+          const json d = tool_dump ({ { "kind", w.hang_kind }, { "comment", "sk_watch: " + why } });
+          h ["dump"] = d ["file"];
+          if (d.contains ("x86_script")) h ["x86_script"] = d ["x86_script"];
+          h ["paused_ms"] = d ["paused_ms"];
+        }
+        catch (const Error& e) { h ["dump_failed"] = e.text; }
+      }
+      else h ["dump"] = "none: the most dumps were written";
+
+      AcquireSRWLockExclusive (&w.lock);
+      h ["t"] = ms_of (w.t);
+      w.hangs.push_back (h);
+      if (w.events.size () < 20000) w.events.push_back ({ { "t", h ["t"] }, { "mark", "hang: " + why } });
+      ReleaseSRWLockExclusive (&w.lock);
+    }
+
+    if (WaitForSingleObject (w.r.process, 0) == WAIT_OBJECT_0) break;
+    Sleep (250);
+  }
+  return 0;
+}
+
 static void end_watch (void)
 {
   if (! g_watch) return;
   InterlockedExchange (&g_watch->stop, 1);
-  if (g_watch->thread) { WaitForSingleObject (g_watch->thread, INFINITE); CloseHandle (g_watch->thread); }
+  if (g_watch->thread)      { WaitForSingleObject (g_watch->thread, INFINITE);      CloseHandle (g_watch->thread); }
+  if (g_watch->hang_thread) { WaitForSingleObject (g_watch->hang_thread, INFINITE); CloseHandle (g_watch->hang_thread); }
   if (g_watch->r.process) CloseHandle (g_watch->r.process);
   delete g_watch;
   g_watch = nullptr;
@@ -1316,7 +1413,22 @@ static json tool_watch (const json& a)
     const bool         memory = a.contains ("items");
     std::vector <string> vars;
     if (a.contains ("variables")) vars = strings_of (a, "variables", 32);
-    if (! memory && vars.empty ()) throw Error { "Give items, variables or both" };
+
+    int    hang_seconds = 0, hang_dumps = 1;
+    string hang_kind    = "stacks";
+    if (a.contains ("hang"))
+    {
+      const json& h = a ["hang"];
+      if (! h.is_object ()) throw Error { "hang must be an object, such as {\"seconds\": 5}" };
+      for (auto& k : h.items ())
+        if (k.key () != "seconds" && k.key () != "kind" && k.key () != "dumps") throw Error { "Unknown key " + k.key () + " in hang" };
+      hang_seconds = std::clamp (h.value ("seconds", 5), 1, 120);
+      hang_dumps   = std::clamp (h.value ("dumps", 1), 1, 3);
+      hang_kind    = h.value ("kind", "stacks");
+      if (hang_kind != "stacks" && hang_kind != "full") throw Error { "hang kind must be stacks or full" };
+      require (MEMORY, "Writing a dump when the game hangs");
+    }
+    if (! memory && vars.empty () && ! hang_seconds) throw Error { "Give items, variables, hang, or more than one of them" };
 
     Reader r;
     if (memory) r = reader ();
@@ -1384,6 +1496,9 @@ static json tool_watch (const json& a)
     w->vars     = vars;
     w->interval = std::clamp (a.value ("interval_ms", 10), 1, 5000);
     w->seconds  = std::clamp (a.value ("seconds", 60), 1, 1800);
+    w->hang_seconds = hang_seconds;
+    w->hang_dumps   = hang_dumps;
+    w->hang_kind    = hang_kind;
     w->last.resize    (w->count ());
     w->changes.resize (w->count ());
     w->r.process = nullptr;
@@ -1393,7 +1508,8 @@ static json tool_watch (const json& a)
     w->r.process = OpenProcess ((memory ? PROCESS_VM_READ | PROCESS_QUERY_INFORMATION : PROCESS_QUERY_LIMITED_INFORMATION) | SYNCHRONIZE,
                                 FALSE, g_game.pid);
     if (w->r.process) w->thread = CreateThread (nullptr, 0, watch_thread, w, 0, nullptr);
-    if (! w->thread) { end_watch (); throw Error { "Could not start watching" }; }
+    if (w->thread && hang_seconds) w->hang_thread = CreateThread (nullptr, 0, hang_thread, w, 0, nullptr);
+    if (! w->thread || (hang_seconds && ! w->hang_thread)) { end_watch (); throw Error { "Could not start watching" }; }
 
     json out = { { "watching", items.size () }, { "seconds", w->seconds },
              { "note", "Runs in the background. Use action read to see the changes so far, and stop to end it" } };
@@ -1402,6 +1518,10 @@ static json tool_watch (const json& a)
       out ["variables"] = vars.size ();
       out ["variables_every_ms"] = std::max (w->interval, 50);
     }
+    if (hang_seconds)
+      out ["hang"] = { { "seconds", hang_seconds }, { "dumps", hang_dumps }, { "kind", hang_kind },
+                       { "note", "A dump is written when no frame is drawn, or the window does not answer, for that long; once per hang. "
+                                 "Loading screens that draw nothing for that long count too" } };
     return out;
   }
 
@@ -1429,7 +1549,12 @@ static json tool_watch (const json& a)
     return { { "file", utf8 (save_watch (copy_of_data)) }, { "rows", copy_of_data.events.size () } };
   }
 
-  if (action == "stop") { InterlockedExchange (&g_watch->stop, 1); WaitForSingleObject (g_watch->thread, INFINITE); }
+  if (action == "stop")
+  {
+    InterlockedExchange (&g_watch->stop, 1);
+    WaitForSingleObject (g_watch->thread, INFINITE);
+    if (g_watch->hang_thread) WaitForSingleObject (g_watch->hang_thread, INFINITE);
+  }
 
   Watch& w = *g_watch;
   AcquireSRWLockExclusive (&w.lock);
@@ -1453,6 +1578,12 @@ static json tool_watch (const json& a)
   else if (i < w.events.size ()) out ["next_from"] = i;
   if (! w.triggers.empty ()) { out ["notifications"] = w.fired; if (w.fired) out ["last_notification"] = w.notified; }
   if (w.full)               out ["warning"]   = "Too many changes; the last ones were not kept";
+  if (w.hang_seconds)
+  {
+    out ["hangs"] = w.hangs;
+    if (! w.hang_note.empty ()) out ["hang_note"] = w.hang_note;
+    if (! w.hangs.empty ())     out ["hang_warning"] = "The dumps hold the game's memory, which can include personal data. Delete them when done";
+  }
   if (! w.vars.empty ())
   {
     out ["variable_samples"] = w.var_samples;

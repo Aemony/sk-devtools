@@ -31,7 +31,14 @@ the game is hung, if it was attached before, or its bridge can still be reached.
 - Samples count time, also while a thread waits. `cpu_percent` tells working from waiting. `functions` counts all shown threads together.
 - Each thread is paused while its registers and up to 128 KB of its stack are copied (how long was not measured). If sk-mcp is
   killed in just that moment, the thread stays paused.
-- Code without unwind data (hook trampolines, code made while running) and 32-bit code can end a stack too early.
+- **Code made while running** (JIT), outside every module, is asked of the game's bridge, once per function and in one batch per stack:
+  - 64-bit: the unwind data the code's maker registered with Windows (`RtlAddFunctionTable` and the like), so the stack goes on below it.
+  - In a game that runs Mono (Unity's Mono games, not IL2CPP), the method's name: `mono!UnityEngine.EventSystems.EventSystem:Update+0xd1`.
+    Mono is asked from a thread of the bridge, for at most 2 seconds; if Mono's own locks are held (it may be what hangs), the bridge says
+    it is busy and the stack goes on without names, with a `note`. Code that is not Mono's shows as `0x… (in 0x…)`.
+  - `code_outside_modules` in the result says how many functions were found and whether Mono was there. A bridge from before 0.8.0 does
+    not know this (restart the game).
+- Code without unwind data (hook trampolines, JIT code that did not register any) and 32-bit code can end a stack too early.
 
 ## Input
 
@@ -126,6 +133,19 @@ send to whoever can read it.
   `full` dump, so the script points `.cxr` at each thread's. Open it with `cdb -z <dump> -cf <script>`, and delete it with the dump. In
   a `full` dump, `.effmach x86` (or `!wow64exts.sw`) is enough.
 
+### When it hangs
+
+For a hang that comes now and then, `sk_watch` with `hang` (`{ "seconds": 5 }`) writes a dump by itself when no frame was drawn, or
+the window did not answer, for that long (level memory). It checks four times a second.
+
+- `kind` `stacks` (default) or `full`; `dumps` (default 1, at most 3): once per hang, until that many were written.
+- `read` lists them in `hangs`, with `why`, the dump, `x86_script` for a 32-bit game, and how long the game was paused; each is also a mark
+  in the events. `hang_note` says when frames could not be counted (a bridge from before 0.8.0, or none), so only the window counts.
+- A minimized window draws nothing and is not a hang. **A loading screen that draws nothing for that long is one**: choose `seconds`
+  above the longest load.
+- It can go with `items` and `variables` or alone, for as long as the watch runs (`seconds`, default 60, at most 1800); give a long
+  `seconds` and `stop` it when done.
+
 ## Trace
 
 `sk_trace` records calls to the game's DXGI swap chain and its factory for `seconds` (default 10): `ResizeBuffers`, `ResizeBuffers1`, `ResizeTarget`,
@@ -185,6 +205,12 @@ of SK variables while the frame limit changed; Windows' modules named from the s
 opened in cdb, with their comment and stacks. That test found, and these were fixed: the taskbar in front of the game was not counted as
 covering it; `stop` said the trace was still recording; `sk_watch` missed a variable's last change; its reads of variables filled the
 bridge's log (they are now left out of it); and a 32-bit `stacks` dump had no 32-bit stacks (now checked in cdb by `memory.ps1` too).
+
+In version 0.8.0: in `memory.ps1`, a stack walked through code made at run time with its unwind data registered (64-bit), and one that ends
+there without it (32-bit); a dump written by `sk_watch` while the window was hung, and none while it ran. In Helltaker (64-bit): sampled
+stacks of the main thread through five of Mono's methods (`EventSystem:Update`, `StandaloneInputModule:ShouldActivateModule`...) and on to
+`RtlUserThreadStart`, and a hang watch that wrote nothing while the game ran. Not tested: Mono in a 32-bit game, Mono while it is hung, and a
+real game's hang.
 
 In NieR: Automata (64-bit, global injection, SK 26.11.26 with its PDB): stacks once, with Special K's names and lines, and sampled while
 the game kept its frame rate; `sk_input` with a key, the middle mouse button and a gamepad button held, next to the game's own mouse

@@ -347,6 +347,13 @@ $main = @($r.stacks | Where-Object { $_.threads | Where-Object { $_.window } })
 Check 'hung window thread' (($main[0].frames -join ' ') -match 'Sleep|Delay' -and ($main[0].frames -join ' ') -match 'exe\+') $main
 Start-Sleep -Seconds 5
 
+# Code made while running (JIT), outside every module: with Windows' unwind data in 64-bit, as Mono registers it
+[void][SkTest]::PostMessageW($hwnd, 0x800C, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 500
+$r = Invoke-Tool sk_stacks @{ threads = @('test jit'); depth = 40 }
+$jit = ($r.stacks[0].frames -join ' | ')
+if ($x64) { Check 'walks through JIT code' ($jit -match '0x[0-9a-f]+ \(in 0x[0-9a-f]+\)' -and $jit -match 'BaseThreadInitThunk|RtlUserThreadStart' -and $r.code_outside_modules.functions -ge 1 -and -not $r.code_outside_modules.mono) $r }
+else      { Check 'JIT code without unwind data' ($jit -match '\(no module\)' -and $null -ne $r.code_outside_modules) $r }
+
 # Symbols of every module, from the symbol path
 $r = Invoke-Tool sk_stacks @{ symbols = 'server'; depth = 40 }
 if ($r.symbols.warning) { Check 'says that it cannot download' ($r.symbols.warning -match 'symsrv') $r.symbols }
@@ -382,6 +389,22 @@ $r = Invoke-Tool sk_dump @{ kind = 'full' };                              Check 
 if (-not $r.failed) { Remove-Item -LiteralPath $r.file }
 $r = Invoke-Tool sk_dump @{ kind = 'everything' };                        Check 'unknown kind of dump' $r.failed $r
 $r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after dumps' ($r.frames -gt 2) $r
+
+# A dump when the game hangs, once per hang
+$r = Invoke-Tool sk_watch @{ hang = @{ seconds = 2 }; seconds = 30 };    Check 'watch for hangs' (-not $r.failed -and $r.hang.seconds -eq 2) $r
+$r = Invoke-Tool sk_watch @{ hang = @{ minutes = 2 } };                    Check 'unknown hang key' $r.failed $r
+$r = Invoke-Tool sk_watch @{ hang = @{ seconds = 2 }; seconds = 30 }
+Start-Sleep -Seconds 2
+$r = Invoke-Tool sk_watch @{ action = 'read' };                            Check 'no hang while the game runs' ($r.hangs.Count -eq 0 -and -not $r.hang_note) $r
+[void][SkTest]::PostMessageW($hwnd, 0x8002, [IntPtr]5000, [IntPtr]::Zero)
+Start-Sleep -Seconds 8
+$r = Invoke-Tool sk_watch @{ action = 'stop' }
+$h = @($r.hangs)
+Check 'dump when hung' ($h.Count -eq 1 -and $h[0].dump -and (Test-Path -LiteralPath $h[0].dump) -and $h[0].why -and $r.hang_warning) $r
+foreach ($x in $h) {
+  if ($x.dump -and (Test-Path -LiteralPath $x.dump)) { Remove-Item -LiteralPath $x.dump }
+  if ($x.x86_script) { Remove-Item -LiteralPath $x.x86_script -ErrorAction SilentlyContinue }
+}
 
 # Modules
 $r = Invoke-Tool sk_modules

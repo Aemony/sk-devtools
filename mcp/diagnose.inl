@@ -46,6 +46,7 @@ class Walker
 public:
   Walker (const Reader& r, bool server = false) : m_r (r), m_server (server)
   {
+    g_dbghelp.lock ();   // Until the walker goes
     for (auto& m : r.mods) m_mods.push_back ({ m });
 
     m_options = SymGetOptions ();
@@ -95,11 +96,38 @@ public:
   {
     if (m_initialized) SymCleanup (session ());
     SymSetOptions (m_options);
+    g_dbghelp.unlock ();
   }
 
   Walker (const Walker&) = delete;
 
   bool symbols (void) const { return m_symbols; }
+
+  // Code outside every module, made while the game runs (JIT): the bridge says how to unwind it (64-bit), and if the
+  // game runs Mono, which method it is. Asked once for each function. Needs level memory
+  void use_game_code (void) { m_code = true; }
+
+  // Asks for the names of these addresses at once, rather than one at a time while naming
+  void prepare (const std::vector <u64>& pcs)
+  {
+    if (! m_code) return;
+    std::vector <u64> ask;
+    for (size_t i = 0; i < pcs.size (); ++i)
+    {
+      const u64 at = i == 0 ? pcs [i] : pcs [i] - 1;
+      if (! jit_at (at) && ! m_not_jit.count (at) && ! module_of (at)) ask.push_back (at);
+    }
+    if (! ask.empty ()) ask_code (ask);
+  }
+
+  // What came of it, if any code was outside modules
+  json code_report (void) const
+  {
+    if (! m_asked) return nullptr;
+    json j = { { "mono", m_mono }, { "functions", m_jit.size () } };
+    if (! m_code_note.empty ()) j ["note"] = m_code_note;
+    return j;
+  }
 
   // With server: what came of it
   json symbol_report (void) const
@@ -199,6 +227,77 @@ private:
     return m.pdb == 1;
   }
 
+  struct JitFunction
+  {
+    u64             start = 0, end = 0, base = 0;
+    RuntimeFunction rf    = { };   // Relative to base, when Windows has unwind data for it
+    bool            unwind = false;
+    string          name;          // The Mono method, if any
+  };
+
+  const JitFunction* jit_at (u64 at) const
+  {
+    auto it = m_jit.upper_bound (at);
+    if (it == m_jit.begin ()) return nullptr;
+    --it;
+    return at < it->second.end ? &it->second : nullptr;
+  }
+
+  const JitFunction* jit (u64 at)
+  {
+    if (! m_code) return nullptr;
+    if (auto f = jit_at (at)) return f;
+    if (m_not_jit.count (at)) return nullptr;
+    ask_code ({ at });
+    return jit_at (at);
+  }
+
+  void ask_code (const std::vector <u64>& list)
+  {
+    m_asked = true;
+    try
+    {
+      // quiet: left out of the bridge's log, as a walk can ask many times
+      const json r = ask_bridge ({ { "op", "code" }, { "addresses", list }, { "names", true }, { "quiet", true } }, 5000);
+      if (r.value ("busy", false))
+      {
+        m_code      = false;
+        m_code_note = "Mono did not answer in time (one of the game's threads may hold its locks): code it compiled is not named";
+        return;
+      }
+      if (r.value ("mono", false)) m_mono = true;
+      for (auto& c : r.at ("code"))
+      {
+        const u64   at = c.at ("at").get <u64> ();
+        JitFunction f;
+        if (c.contains ("unwind"))
+        {
+          auto& u  = c ["unwind"];
+          f.base   = u.at ("base").get <u64> ();
+          f.rf     = { u.at ("begin").get <DWORD> (), u.at ("end").get <DWORD> (), u.at ("data").get <DWORD> () };
+          f.unwind = true;
+          f.start  = f.base + f.rf.begin;
+          f.end    = f.base + f.rf.end;
+        }
+        if (c.contains ("start"))
+        {
+          f.start = c ["start"].get <u64> ();
+          f.end   = f.start + c.value ("size", 0);
+          f.name  = c.value ("name", "");
+        }
+        if (! f.start || at < f.start || at >= f.end) { m_not_jit.insert (at); continue; }
+        m_jit [f.start] = f;
+      }
+    }
+    catch (const Error& e)
+    {
+      m_code      = false;
+      m_code_note = e.text.find ("Unknown operation") != string::npos
+                  ? "The game's bridge is from an older sk-devtools: restart the game for names of code made while it runs (Mono)"
+                  : "Code made while the game runs is not named: " + e.text;
+    }
+  }
+
   StackModule* module_of (u64 address)
   {
     for (auto& m : m_mods)
@@ -266,7 +365,13 @@ private:
   string make_name (u64 address, u64 at)
   {
     StackModule* m = module_of (at);
-    if (! m) return hex_text (address) + " (no module)";
+    if (! m)
+    {
+      if (const JitFunction* j = jit (at))
+        return j->name.empty () ? hex_text (address) + " (in " + hex_text (j->start) + ")"   // Made while running, with unwind data
+                                : "mono!" + j->name + "+" + hex_text (address - j->start);
+      return hex_text (address) + " (no module)";
+    }
 
     const string place = m_r.text (address);
 
@@ -328,13 +433,17 @@ private:
     if (! w.m_r.x64) return w.m_symbols || w.m_server ? SymFunctionTableAccess64 (w.session (), at) : nullptr;
 
     StackModule* m = w.module_of (at);
-    return m ? (PVOID)w.function_at (*m, (DWORD)(at - m->mod.base)) : nullptr;
+    if (m) return (PVOID)w.function_at (*m, (DWORD)(at - m->mod.base));
+    const JitFunction* j = w.jit (at);
+    return j && j->unwind && at >= j->base + j->rf.begin && at < j->base + j->rf.end ? (PVOID)&j->rf : nullptr;
   }
 
   static DWORD64 CALLBACK module_base (HANDLE, DWORD64 at)
   {
     StackModule* m = s_this->module_of (at);
-    return m ? m->mod.base : 0;
+    if (m) return m->mod.base;
+    const JitFunction* j = s_this->m_r.x64 ? s_this->jit (at) : nullptr;
+    return j && j->unwind ? j->base : 0;
   }
 
   static inline Walker* s_this = nullptr;
@@ -346,6 +455,10 @@ private:
   u64                        m_low = 0, m_high = 0, m_sk = 0;
   DWORD                      m_options     = 0;
   bool                       m_initialized = false, m_symbols = false, m_server = false, m_download = false;
+  std::map <u64, JitFunction> m_jit;     // By start
+  std::set <u64>             m_not_jit;  // Addresses outside modules that are not known code either
+  bool                       m_code = false, m_mono = false, m_asked = false;
+  string                     m_code_note;
   wstring                    m_full;   // With server: the symbol path given to dbghelp
   string                     m_unity;  // With server: Unity's symbol server, once UnityPlayer.dll was looked up
   string                     m_path;
@@ -480,6 +593,7 @@ static json tool_stacks (const json& a)
   if (symbols != "special_k" && symbols != "server") throw Error { "symbols must be special_k or server" };
 
   Walker walker (r, symbols == "server");
+  walker.use_game_code ();
   json   out;
 
   auto about = [&](const ThreadInfo& t)
@@ -492,6 +606,7 @@ static json tool_stacks (const json& a)
   auto text = [&](const std::vector <u64>& pcs)
   {
     json f = json::array ();
+    walker.prepare (pcs);
     for (size_t i = 0; i < pcs.size (); ++i) f.push_back (walker.name (pcs [i], i == 0));
     return f;
   };
@@ -617,6 +732,8 @@ static json tool_stacks (const json& a)
 
   if (symbols == "server")     out ["symbols"] = walker.symbol_report ();
   else if (! walker.symbols ()) out ["symbols"] = "No matching PDB next to Special K: its functions have no names";
+  const json code = walker.code_report ();
+  if (! code.is_null ())       out ["code_outside_modules"] = code;
   if (! r.x64)             out ["warning"] = "32-bit stacks can be incomplete, or have frames that are not real. Who waits for whom is mostly unknown: no deadlock shown does not mean that there is none";
   return out;
 }

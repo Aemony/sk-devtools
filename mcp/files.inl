@@ -150,8 +150,13 @@ static json tool_dump (const json& a)
   LARGE_INTEGER t0, t1, fq;
   QueryPerformanceFrequency (&fq);
   QueryPerformanceCounter (&t0);
-  const BOOL  ok  = MiniDumpWriteDump (p, g_game.pid, f, type, nullptr, &streams, &cb);
-  const DWORD err = GetLastError ();
+  BOOL  ok;
+  DWORD err;
+  {
+    std::lock_guard <std::recursive_mutex> only_one (g_dbghelp);
+    ok  = MiniDumpWriteDump (p, g_game.pid, f, type, nullptr, &streams, &cb);
+    err = GetLastError ();
+  }
   QueryPerformanceCounter (&t1);
 
   LARGE_INTEGER size = { };
