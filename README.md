@@ -6,7 +6,7 @@ Tools, reference docs and assistant skills for troubleshooting and developing
 | Tool | Does | Docs |
 |---|---|---|
 | `sk-mcp` | MCP server: lets an AI assistant inspect and adjust Special K in a running game, with permission and undo | [docs/mcp.md](docs/mcp.md) |
-| | Finds and tests addresses in the game's memory | [docs/memory.md](docs/memory.md) |
+| | Finds and tests addresses in the game's memory, finds the code that writes them, and patches code | [docs/memory.md](docs/memory.md) |
 | | Shows what a game is doing: stacks, input, frame times, modules, a timeline of its start, hooks, dumps, swap chain calls, screenshots | [docs/diagnose.md](docs/diagnose.md) |
 | `sk-bridge` | The DLL in the game that sk-mcp talks to | [docs/bridge.md](docs/bridge.md) |
 | `sk-attach` | Loads the bridge or a probe into a game that is already running | [docs/attach.md](docs/attach.md) |

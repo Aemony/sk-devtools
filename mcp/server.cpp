@@ -34,6 +34,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -57,7 +58,7 @@ using json = nlohmann::json;
 using std::string;
 using std::wstring;
 
-static const char* VERSION  = "0.9.0"; // Same as .claude-plugin/plugin.json
+static const char* VERSION  = "0.10.0"; // Same as .claude-plugin/plugin.json
 static const int   PROTOCOL = 2;       // Must match bridge/bridge.cpp
 
 struct Error { string text; };
@@ -1114,7 +1115,9 @@ static void choose_debuggers (void)
   g_debuggers = dir;
 }
 
+#include "x86.inl"
 #include "memory.inl"
+#include "debug.inl"
 #include "diagnose.inl"
 #include "loader.inl"
 #include "files.inl"
@@ -1189,10 +1192,11 @@ static const std::vector <Tool>& tools (void)
       { "items" }, true, tool_read },
 
     { "sk_write", "Writes typed values to the game's memory or code. Keeps the old bytes, and puts them back on disconnect. Refuses to write "
-                  "anything unless all of it can be read. A wrong write can crash the game: read and check first. Needs level full.",
+                  "anything unless all of it can be read. A wrong write can crash the game: read and check first. Code (type asm) is written "
+                  "while the game's other threads are paused. For code longer than the instructions it replaces, use sk_patch. Needs level full.",
       { { "writes", d ({ { "type", "array" }, { "items", { { "type", "object" }, { "properties", {
                           { "at",    d (S, "Address, as in sk_read") },
-                          { "type",  d (S, "As in sk_read, or bytes with a hexadecimal value") },
+                          { "type",  d (S, "As in sk_read; bytes with a hexadecimal value; or asm with instructions, as in sk_code assemble, assembled for this address") },
                           { "value", d ({ { "type", { "string", "number" } } }, "Decimal, or 0x for hexadecimal") } } },
                           { "required", { "at", "value" } } } } }, "Up to 64") } }, { "writes" }, false, tool_write },
 
@@ -1265,15 +1269,50 @@ static const std::vector <Tool>& tools (void)
         { "items",   d (names, "The game's own input state, as in sk_read, up to 64") } }, { }, true, tool_input },
 
     { "sk_code", "Looks at code in the game's memory. find: a byte pattern. refs: instructions that refer to an address, and what they do "
-                 "with it. disassemble: instructions at an address. Needs level memory.",
-      { { "action",   d ({ { "type", "string" }, { "enum", { "find", "refs", "disassemble" } } }, "") },
-        { "at",       d (S, "refs, disassemble: address, as in sk_read") },
+                 "with it. disassemble: instructions at an address. assemble: x86/x64 instructions in Intel syntax (as disassemble writes them) to "
+                 "bytes for an address, with what the debugger engine reads in them as a check; writes nothing. Needs level memory.",
+      { { "action",   d ({ { "type", "string" }, { "enum", { "find", "refs", "disassemble", "assemble" } } }, "") },
+        { "at",       d (S, "refs, disassemble: address, as in sk_read. assemble: where the code would go, default the exe's start") },
+        { "code",     d (S, "assemble: instructions, one per line or between ;. Numbers are hexadecimal (0x, h or neither; 0n for decimal). "
+                            "Addresses as in sk_read, e.g. [exe+1234] (RIP-relative in 64-bit) or jmp exe+1234. Labels (name:), db/dw/dd/dq, "
+                            "f32(1.5) for a float's bits. # starts a comment") },
         { "pattern",  d (S, "find: e.g. 48 8B ?? 05") },
         { "module",   d (S, "find: default exe") },
         { "data",     d (B, "find: also outside code") },
         { "function", d (B, "disassemble: from the start of the function (64-bit)") },
         { "count",    d (I, "disassemble: default 30 instructions") },
         { "limit",    d (I, "find, refs: default 40") } }, { "action" }, true, tool_code },
+
+    { "sk_patch", "Puts code into the game without looking for room: replaces whole instructions at a site (at least 5 bytes) with a jump to a "
+                  "stub in memory allocated within 2 GB, which runs the given code and jumps back. In the code, {orig} is the replaced "
+                  "instructions, moved so that relative jumps and RIP-relative operands still lead to the same place, and {back} the address after "
+                  "them. Refuses sites that are not the start of an instruction, or that something jumps into. Written while the game's other "
+                  "threads are paused; undone on sk_detach and sk_restore. Needs level full.",
+      { { "at",     d (S, "Site, as in sk_read. Must be the start of an instruction") },
+        { "code",   d (S, "The stub, as in sk_code assemble, e.g. \"{orig}\\nmovss dword ptr [rbx+10h],xmm1\". A jump to {back} is added at its end") },
+        { "length", d (I, "Bytes to replace: must end where an instruction ends. Default: the fewest whole instructions of 5 bytes or more") },
+        { "from",   d (S, "An address at or before the site where an instruction starts, e.g. the function's start. Needed when the function's "
+                          "start is not known (32-bit games, code without unwind data)") } }, { "at", "code" }, false, tool_patch },
+
+    { "sk_breakpoint", "Hardware breakpoint: which instructions write (or read, or execute) an address, for a few seconds, without stopping the "
+                       "game. Returns each instruction with its disassembly, how often it hit, its callers, and the value after a write. Can wait "
+                       "until the value equals something or changes by more than some amount before it arms. Uses a debug register in every "
+                       "thread, and takes it out of all of them when the time is up, on stop, and on disconnect. Each hit costs the game a little "
+                       "time. Needs level full.",
+      { { "action",   d ({ { "type", "string" }, { "enum", { "start", "read", "stop" } } }, "Default start, which ends an earlier one") },
+        { "at",       d (S, "start: address, as in sk_read, resolved once at the start. A multiple of the size") },
+        { "kind",     d ({ { "type", "string" }, { "enum", { "write", "readwrite", "execute" } } }, "Default write") },
+        { "size",     d (I, "1, 2, 4 (default) or 8 bytes; execute: 1") },
+        { "type",     d (S, "Of the value, for when and value_after, as in sk_read. Default: unsigned of the size") },
+        { "seconds",  d ({ { "type", "number" } }, "How long, also while waiting for when: default 5, at most 240") },
+        { "wait",     d (B, "Default true: returns when the time is up. false: returns at once; then read and stop") },
+        { "when",     d ({ { "type", "object" }, { "properties", {
+                          { "equals",     d ({ { "type", { "string", "number" } } }, "Arm when the value is this") },
+                          { "changes_by", d ({ { "type", "number" } }, "Arm when the value differs from the one at the start by more than this") } } } },
+                         "Waits for the value before it arms, e.g. for the right object or moment") },
+        { "depth",    d (I, "Callers per stack, default 6, at most 7") },
+        { "max_hits", d (I, "Ends early after this many hits, default 100000") },
+        { "limit",    d (I, "Instructions to show, default 30") } }, { }, false, tool_breakpoint },
 
     { "sk_signature", "Makes byte patterns that find an address again in other builds, and proves that each matches exactly once in the game "
                       "and in other files. For data, patterns are made of the instructions that refer to it. Needs level memory.",
@@ -1512,6 +1551,7 @@ static int call (const std::vector <string>& a)
   return r.value ("isError", true) ? 1 : 0;
 }
 
+#ifndef SK_MCP_NO_MAIN // mcp/test/asm-test.cpp has its own
 int wmain (int argc, wchar_t** argv)
 {
   SetProcessDpiAwarenessContext (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1543,3 +1583,4 @@ int wmain (int argc, wchar_t** argv)
                    "       sk-mcp.exe call [game] <tool> [key=value ...]\n");
   return 1;
 }
+#endif

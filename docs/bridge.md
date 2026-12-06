@@ -29,7 +29,7 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 
 | `op` | Arguments | |
 |---|---|---|
-| `hello` | | Protocol version, process, SK DLL, config folder, window, changes |
+| `hello` | | Protocol version, process, SK DLL, config folder, window, changes, and `features` that older bridges lack |
 | `get` | `names`, `quiet` | Types and exact values. With `quiet` true, a successful `get` is left out of `sk-bridge.log` (for repeated reads) |
 | `set` | `name`, `value` | Changes a variable. Refuses text that SK would turn into 0, and text values over 31 characters |
 | `run` | `line` | Runs a command; refuses variables |
@@ -40,7 +40,9 @@ SK's log should then say `Plug-In Init Success (sk-bridge64.dll)`.
 | `graphics` | | Device and swap chain |
 | `restore` | `names` (optional) | Undoes changes |
 | `keep` | | Forgets the old values, also of memory |
-| `poke` | `writes`: `address`, `bytes` (both hex) | Writes to the game's memory, after checking that all of it can be read. Keeps the old bytes |
+| `poke` | `writes`: `address`, `bytes` (both hex), `code` | Writes to the game's memory, after checking that all of it can be read. Keeps the old bytes. With `code` true, while the game's other threads are paused and none is inside the bytes |
+| `stub` | `action` `place` (`near`, `size`), `apply` (`site`, `before`, `bytes`, `stub`, `stub_bytes`, `size`) | For sk_patch: where a stub would go, within 2 GB of `near` (it allocates memory for it); then writes the stub, and the jump at the site as `code` above. Undone like `poke` |
+| `breakpoint` | `action` (`start`, `read`, `stop`), `address`, `kind`, `size`, `seconds`, `depth`, `max_hits`, `equals` or `changes_by` and `type` | A hardware breakpoint in every thread; see [memory.md](memory.md#which-code-writes-it). Taken out on `stop`, when the time is up, and on disconnect |
 | `unpoke` | | Puts all of it back |
 | `notify` | `id`, `type` (0 success, 1 warning, 2 error, 3 info), `title`, `text`, `ms` | Shows a notification, if this Special K can |
 | `trace` | `action` (`start`, `read`, `stop`), `seconds`, `from`, `limit` | Replaces entries of the method tables of SK's swap chain and its factory, and records calls; see [diagnose.md](diagnose.md#trace). Put back on `stop` and on disconnect |

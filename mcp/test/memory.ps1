@@ -611,6 +611,75 @@ $r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 
 $r = Invoke-Tool sk_files @{ action = 'read' };                           Check 'detach ends the file trace' (-not $r.failed -and -not $r.recording) $r
 $r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after that' ($r.frames -gt 2) $r
 
+# A stub with sk_patch: read_big loads g_big; in 64-bit code RIP-relative, so {orig} must be moved right
+$big = "exe+$($rva.rex)"
+$siteBefore = (Read-One "${big}:u8:8").values -join ','
+$patch = @{ at = $big; code = $(if ($x64) { "{orig}`nmov qword ptr [exe+$($rva.patched)],rax" } else { "mov dword ptr [exe+$($rva.patched)],12345678h`n{orig}" }) }
+if (-not $x64) {
+  $r = Invoke-Tool sk_patch $patch;                                       Check 'patch needs from in 32-bit code' ($r.failed -and $r.error -match 'from') $r
+}
+$patch.from = $big # read_big is a leaf function: no unwind data in 64-bit code either
+$r = Invoke-Tool sk_patch @{ at = "$big+1"; code = '{orig}'; from = $big }; Check 'patch refuses the middle of an instruction' ($r.failed -and $r.error -match 'not the start') $r
+$r = Invoke-Tool sk_patch @{ at = $big; code = '{orig}'; from = $big; length = 6 }; Check 'patch refuses a length inside an instruction' ($r.failed -and $r.error -match 'ends inside') $r
+$r = Invoke-Tool sk_patch @{ at = $big; code = 'mov eax,[nothing]'; from = $big }; Check 'patch refuses code it cannot assemble' ($r.failed -and $r.error -match 'assemble') $r
+Check 'nothing patched yet' (((Read-One "${big}:u8:8").values -join ',') -eq $siteBefore)
+$r = Invoke-Tool sk_patch $patch
+Check 'patch' (-not $r.failed -and $r.stub -and $r.length -ge 5 -and $r.jump -match '^e9' -and $r.replaced.Count -ge 1) $r
+Start-Sleep -Milliseconds 300
+$want = if ($x64) { 0x1122334455667788 } else { 0x12345678 }
+$v = (Read-One "exe+$($rva.patched):$(if ($x64) { 'u64' } else { 'u32' })").value
+Check 'the stub runs, with the moved instruction' ($v -eq $want) $v
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on with the patch' ($r.frames -gt 2) $r
+$r = Invoke-Tool sk_patch $patch;                                         Check 'the same site twice is refused' ($r.failed -and $r.error -match 'overlaps') $r
+$r = Invoke-Tool sk_snapshot;                                             Check 'patch listed as a change' (@($r.memory_changes | Where-Object { $_.stub }).Count -eq 1) $r.memory_changes
+$r = Invoke-Tool sk_restore;                                              Check 'restore takes the patch out' (@($r.memory_restored | Where-Object { $_.result -eq 'restored' }).Count -eq 1) $r
+Check 'site is back' (((Read-One "${big}:u8:8").values -join ',') -eq $siteBefore)
+[void](Invoke-Tool sk_write @{ writes = @(@{ at = "exe+$($rva.patched)"; value = '0' }) }); Start-Sleep -Milliseconds 300
+Check 'the stub runs no more' ((Read-One "exe+$($rva.patched):u32").value -eq 0)
+[void](Invoke-Tool sk_restore)
+$r = Invoke-Tool sk_patch $patch;                                         Check 'patch again' (-not $r.failed) $r
+$r = Invoke-Tool sk_detach;                                               Check 'detach takes the patch out' (@($r.memory_restored | Where-Object { $_.result -eq 'restored' }).Count -eq 1) $r
+[void](Invoke-Tool sk_attach @{ game = $exe; level = 'full' })
+Check 'site is back after detach' (((Read-One "${big}:u8:8").values -join ',') -eq $siteBefore)
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after the patch' ($r.frames -gt 2) $r
+
+# Assembly
+$r = Invoke-Tool sk_code @{ action = 'assemble'; at = "exe+$($rva.unused)"; code = "mov eax,dword ptr [exe+$($rva.state)]`nret" }
+Check 'assemble, checked by the debugger engine' (-not $r.failed -and $r.check.Count -eq 2 -and $r.check[0].code -match "exe\+0x$($rva.state)" -and $r.check[1].code -eq 'ret') $r
+$r = Invoke-Tool sk_write @{ writes = @(@{ at = "exe+$($rva.unused)"; type = 'asm'; value = 'xor eax,eax; ret' }) }
+Check 'write assembly' (-not $r.failed -and $r.writes[0].after -eq '31c0c3') $r
+[void](Invoke-Tool sk_restore)
+
+# Hardware breakpoints
+$counter = "exe+$($rva.counter)"
+$r = Invoke-Tool sk_breakpoint @{ at = $counter; seconds = 2 }
+$w = @($r.instructions | Where-Object { $_.code -match "exe\+0x$($rva.counter)" })
+Check 'breakpoint on writes' (-not $r.failed -and $r.hits -gt 10 -and $w.Count -ge 1 -and $w[0].stacks.Count -ge 1 -and $w[0].thread -eq $guiTid -and
+                               $null -ne $w[0].value_after -and $r.still_set -eq 0 -and $r.state -match 'time') $r
+if ($w.Count) { Write-Output "      writer: $($w[0].at) $($w[0].code) <- $(@($w[0].stacks)[0].callers -join ' <- ')" }
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after the breakpoint' ($r.frames -gt 2) $r
+$r = Invoke-Tool sk_breakpoint @{ at = "exe+$($rva.function)"; kind = 'execute'; seconds = 1 }
+Check 'breakpoint on execution' (-not $r.failed -and $r.hits -gt 5 -and $r.instructions[0].at -eq "exe+0x$($rva.function)" -and
+                                 $r.instructions[0].stacks[0].callers[0] -match '^exe\+') $r
+$r = Invoke-Tool sk_breakpoint @{ at = $state; seconds = 15; wait = $false; when = @{ equals = 9 } }
+Check 'breakpoint waits' (-not $r.failed -and $r.state -eq 'waiting') $r
+Set-State 4
+$r = Invoke-Tool sk_breakpoint @{ action = 'read' };                      Check 'not armed before the value' ($r.state -eq 'waiting' -and $r.hits -eq 0) $r
+Set-State 9; Set-State 3
+$r = Invoke-Tool sk_breakpoint @{ action = 'stop' }
+Check 'armed by the value' ($r.hits -eq 1 -and $r.instructions[0].value_after -eq 3 -and $r.state -match 'stopped' -and $r.still_set -eq 0) $r
+$r = Invoke-Tool sk_breakpoint @{ at = $counter; seconds = 1; when = @{ changes_by = 0x7FFFFFFF } }
+Check 'condition never met' (-not $r.failed -and $r.hits -eq 0 -and $r.state -match 'before the condition') $r
+$r = Invoke-Tool sk_breakpoint @{ at = "$state+1" };                      Check 'breakpoint refuses a misaligned address' ($r.failed) $r
+$r = Invoke-Tool sk_breakpoint @{ at = $state; seconds = 300 };           Check 'breakpoint refuses more than 240 s' ($r.failed) $r
+$r = Invoke-Tool sk_breakpoint @{ at = $counter; seconds = 60; wait = $false }; Check 'breakpoint in the background' (-not $r.failed) $r
+Start-Sleep -Milliseconds 500
+[void](Invoke-Tool sk_detach)
+[void](Invoke-Tool sk_attach @{ game = $exe; level = 'full' })
+$r = Invoke-Tool sk_breakpoint @{ action = 'read' }
+Check 'detach ends the breakpoint' (-not $r.failed -and $r.state -match 'stopped' -and $r.still_set -eq 0) $r
+$r = Invoke-Tool sk_frames @{ ms = 500 };                                 Check 'game goes on after that' ($r.frames -gt 2) $r
+
 # Code, which is not writable
 $before = (Read-One "exe+$($rva.unused):u8:4").values -join ','
 $r = Invoke-Tool sk_write @{ writes = @(@{ at = "exe+$($rva.unused)"; type = 'bytes'; value = '90 90 90 90' }) }; Check 'write code' ($r.writes[0].after -eq '90909090') $r

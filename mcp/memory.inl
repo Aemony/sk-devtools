@@ -149,6 +149,34 @@ static u64 resolve (const Reader& r, const string& text)
   return v;
 }
 
+// Lets the assembler (x86.inl) use module names, as in addresses
+static x86::Options asm_options (const Reader& r)
+{
+  x86::Options o;
+  o.x64  = r.x64;
+  o.name = [&r](const string& name, u64* v)
+  {
+    try { *v = r.module (name).base; return true; }
+    catch (const Error&) { return false; }
+  };
+  return o;
+}
+
+static std::vector <BYTE> assemble (const Reader& r, const string& text, u64 at, std::vector <x86::Listed>* list = nullptr)
+{
+  std::vector <BYTE> b;
+  string why;
+  if (! x86::assemble (asm_options (r), text, at, &b, list, &why)) throw Error { "Cannot assemble: " + why };
+  if (b.empty ()) throw Error { "There is no code to assemble" };
+  return b;
+}
+
+static bool bridge_has (const char* feature)
+{
+  for (auto& f : g_game.hello.value ("features", json::array ())) if (f == feature) return true;
+  return false;
+}
+
 static const std::map <string, int>& type_sizes (void)
 {
   static const std::map <string, int> t = { { "u8", 1 }, { "i8", 1 }, { "u16", 2 }, { "i16", 2 }, { "u32", 4 }, { "i32", 4 },
@@ -314,8 +342,17 @@ static json tool_write (const json& a)
 
     const string type = w.value ("type", "u32");
     std::vector <BYTE> b;
+    const u64 at = resolve (r, w.at ("at"));
+    bool code = false;
 
-    if (type == "bytes")
+    if (type == "asm")
+    {
+      if (! bridge_has ("code_write")) throw Error { "The game has an older bridge, which cannot write code safely; restart the game" };
+      b = assemble (r, w.at ("value").get <string> (), at);
+      if (b.size () > 256) throw Error { "At most 256 bytes at a time: for longer code, use sk_patch" };
+      code = true;
+    }
+    else if (type == "bytes")
     {
       string h;
       for (char c : w.at ("value").get <string> ()) if (c != ' ') h += c;
@@ -325,8 +362,9 @@ static json tool_write (const json& a)
     }
     else b = value_bytes (r, type, w.at ("value"));
 
-    const u64 at = resolve (r, w.at ("at"));
-    list.push_back ({ { "address", hex_text (at) }, { "bytes", hex_bytes (b.data (), b.size ()) } });
+    json one = { { "address", hex_text (at) }, { "bytes", hex_bytes (b.data (), b.size ()) } };
+    if (code) one ["code"] = true;
+    list.push_back (one);
     types.push_back (type);
     texts.push_back (r.text (at));
   }
@@ -338,7 +376,7 @@ static json tool_write (const json& a)
   {
     json& w = out ["writes"] [i];
     w ["at"] = texts [i];
-    if (types [i] == "bytes") continue;
+    if (types [i] == "bytes" || types [i] == "asm") continue;
     for (auto key : { "before", "after" })
     {
       if (! w.contains (key)) continue;
@@ -397,6 +435,22 @@ struct Image
       const u64   rva   = at <DWORD> (h + 12), bytes = at <DWORD> (h + 8) ? at <DWORD> (h + 8) : at <DWORD> (h + 16);
       sections.push_back ({ s, rva, bytes, (flags & IMAGE_SCN_MEM_EXECUTE) != 0, (flags & IMAGE_SCN_MEM_WRITE) != 0 });
     }
+  }
+
+  // The part of a function that holds it, as its unwind data has it (64-bit); a function can be split in parts, each of
+  // which starts with an instruction. False if not known
+  bool code_range (u64 rva, u64* begin, u64* end) const
+  {
+    if (! x64 || ! exceptions) return false;
+    u64 lo = 0, hi = exceptions_size / 12;
+    while (lo < hi)
+    {
+      const u64 mid = (lo + hi) / 2, e = exceptions + mid * 12;
+      if      (rva <  at <DWORD> (e))     hi = mid;
+      else if (rva >= at <DWORD> (e + 4)) lo = mid + 1;
+      else { *begin = at <DWORD> (e); *end = at <DWORD> (e + 4); return true; }
+    }
+    return false;
   }
 
   // The start of the function that holds it, or 0 if that is not known
@@ -1909,6 +1963,41 @@ static json line_json (const Reader& r, const Disassembler::Line& l)
   return { { "at", r.text (l.address) }, { "bytes", hex_bytes (l.bytes.data (), l.bytes.size ()) }, { "code", l.text } };
 }
 
+// Assembles, and has the debugger engine decode the result where it would go, as a check
+static json code_assemble (const Reader& r, const json& a)
+{
+  const u64 at = a.contains ("at") ? resolve (r, a ["at"]) : r.mods [0].base;
+  std::vector <x86::Listed> list;
+  const std::vector <BYTE> b = assemble (r, a.at ("code").get <string> (), at, &list);
+
+  json lines = json::array ();
+  for (auto& l : list)
+    if (! l.bytes.empty ()) lines.push_back ({ { "at", r.text (l.at) }, { "bytes", hex_bytes (l.bytes.data (), l.bytes.size ()) }, { "source", l.source } });
+
+  json out = { { "at", r.text (at) }, { "bytes", hex_bytes (b.data (), b.size ()) }, { "size", b.size () }, { "lines", lines } };
+
+  const Mod* m = r.module_at (at);
+  if (! m || at + b.size () > m->base + m->size) { out ["note"] = "Not checked: the debugger engine can only decode inside a module"; return out; }
+
+  try
+  {
+    Image copy = live_image (r, *m);
+    memcpy (copy.b.data () + (size_t)(at - m->base), b.data (), b.size ());
+    Disassembler d (copy, r);
+    json check = json::array ();
+    for (u64 p = at; p < at + b.size ();)
+    {
+      const auto l = d.line (p);
+      check.push_back (line_json (r, l));
+      p += l.bytes.size ();
+    }
+    out ["check"] = check;
+  }
+  catch (const Error& e) { out ["check_error"] = e.text; }
+  out ["note"] = "Nothing was written. check is what the debugger engine reads in these bytes";
+  return out;
+}
+
 static json tool_code (const json& a)
 {
   const Reader r      = reader ();
@@ -1925,6 +2014,8 @@ static json tool_code (const json& a)
     for (size_t k = 0; k < hits.size () && k < limit; ++k) list.push_back (r.text (i.base + hits [k]));
     return { { "hits", list }, { "more", hits.size () > limit } };
   }
+
+  if (action == "assemble") return code_assemble (r, a);
 
   const u64  at = resolve (r, a.at ("at"));
   const Mod* m  = r.module_at (at);
@@ -1970,7 +2061,7 @@ static json tool_code (const json& a)
     return out;
   }
 
-  throw Error { "action must be find, refs or disassemble" };
+  throw Error { "action must be find, refs, disassemble or assemble" };
 }
 
 // Hides what differs from build to build: addresses of data and of other code

@@ -28,6 +28,7 @@ extern "C"
   Object                      g_object   = { 1, 4242 };
   Object* volatile            g_pointer  = &g_object;
   Object* volatile*           g_pointer2 = &g_pointer;
+  volatile unsigned long long g_patched  = 0;   // Written by a stub of sk_patch
 }
 
 __declspec (noinline) int state_is (int n)    { return g_state == n ? g_counter * 3 + 17 : g_counter - n * 5; }
@@ -60,7 +61,7 @@ static void write_addresses (const wchar_t* file)
 
   put ("state",   &g_state);   put ("counter", &g_counter); put ("real",     &g_real);     put ("dbl",   &g_double);
   put ("bytes",   g_bytes);    put ("array",   g_array);    put ("big",      &g_big);      put ("object", &g_object);
-  put ("pointer", &g_pointer); put ("pointer2", &g_pointer2);
+  put ("pointer", &g_pointer); put ("pointer2", &g_pointer2); put ("patched", &g_patched);
   put ("function", (void *)&state_is);
   put ("unused",   (void *)&never_called);
   put ("rex",      (void *)&read_big);

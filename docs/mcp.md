@@ -20,6 +20,8 @@ user's desktop.
 | `sk_restore` | Puts changed settings and memory back, also settings an earlier session left | settings |
 | `sk_run` | Runs a console command; not undoable | full |
 | `sk_read`, `sk_capture`, `sk_diff`, `sk_watch`, `sk_code`, `sk_signature` | Find addresses in the game's memory; see [memory.md](memory.md) | memory |
+| `sk_breakpoint` | Which instructions write, read or run an address (hardware breakpoints); see [memory.md](memory.md#which-code-writes-it) | full |
+| `sk_patch` | Puts code into the game in a stub, without looking for room; see [memory.md](memory.md#changing-code) | full |
 | `sk_stacks`, `sk_input` | Show what the game's threads do, and what input there is; see [diagnose.md](diagnose.md) | memory |
 | `sk_modules`, `sk_timeline`, `sk_hooks` | Show how the game was put together: modules and their loads, one timeline of the start, and hooks; see [diagnose.md](diagnose.md) | memory |
 | `sk_dump` | Writes a minidump of the game for cdb or WinDbg; see [diagnose.md](diagnose.md) | memory |
@@ -66,7 +68,8 @@ The list cannot be complete, and VAC is not detected. **Never use this on online
 
 ## Undo
 
-Every change made with `sk_set` or `sk_write` is undone when the assistant disconnects, in whatever way. Exceptions:
+Every change made with `sk_set`, `sk_write` or `sk_patch` is undone when the assistant disconnects, in whatever way, and a
+breakpoint is taken out. Exceptions:
 
 - It was told to keep them (`sk_detach` with `keep_changes`).
 - Something else has changed the value since. It is then left alone; `sk_detach` and `sk_restore` report it.

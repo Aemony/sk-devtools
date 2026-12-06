@@ -87,6 +87,7 @@ static HMODULE       g_sk;
 static std::wstring  g_dir;
 static SRWLOCK       g_lock = SRWLOCK_INIT;  // Held while a request runs
 static volatile LONG g_stop;
+static DWORD         g_worker_tid;           // Serves requests
 static HANDLE        g_pipe = INVALID_HANDLE_VALUE;
 
 static std::string utf8 (const std::wstring& w)
@@ -343,9 +344,15 @@ struct Patch
 {
   uintptr_t          address;
   std::vector <BYTE> before, last;
+  bool               code = false;   // Written while the game's other threads were paused (patch.inl)
+  uintptr_t          stub = 0;       // sk_patch: where the jump at address leads
+  size_t             stub_size = 0;
 };
 
 static std::vector <Patch> g_patches;
+
+// patch.inl
+static bool write_code (uintptr_t address, const std::vector <BYTE>& bytes, std::string* why);
 
 // No C++ objects in here, so that SEH is usable
 static bool guarded_copy (void* to, const void* from, size_t bytes)
@@ -426,7 +433,11 @@ static json describe_patches (void)
 {
   json list = json::array ();
   for (auto& p : g_patches)
-    list.push_back ({ { "address", address_text (p.address) }, { "before", hex (p.before) }, { "changed_to", hex (p.last) } });
+  {
+    json j = { { "address", address_text (p.address) }, { "before", hex (p.before) }, { "changed_to", hex (p.last) } };
+    if (p.stub) j ["stub"] = address_text (p.stub);
+    list.push_back (j);
+  }
   return list;
 }
 
@@ -445,7 +456,7 @@ static json undo_patches (void)
     if (! peek (p.address, now))                                  { r ["result"] = "failed: not readable any more"; done = false; }
     else if (now == p.before)                                       r ["result"] = "already back";
     else if (now != p.last)                                       { r ["result"] = "skipped: something else has changed it since"; r ["now"] = hex (now); }
-    else if (! poke (p.address, p.before) || ! peek (p.address, now) || now != p.before)
+    else if (! (p.code ? write_code (p.address, p.before, nullptr) : poke (p.address, p.before)) || ! peek (p.address, now) || now != p.before)
                                                                   { r ["result"] = "failed: the memory did not change back"; done = false; }
     else                                                            r ["result"] = "restored";
 
@@ -466,6 +477,7 @@ static json op_poke (const json& q)
     const unsigned long long a = strtoull (w.at ("address").get <std::string> ().c_str (), nullptr, 16);
     p.address = (uintptr_t)a;
     p.last    = unhex (w.at ("bytes"));
+    p.code    = w.value ("code", false);
     p.before.resize (p.last.size ());
 
     if (a != p.address || ! peek (p.address, p.before)) throw Error { "Not readable: " + address_text (p.address) + ". Nothing was written" };
@@ -490,15 +502,17 @@ static json op_poke (const json& q)
     const bool ours = it == g_patches.end ();
     if (ours) { g_patches.push_back (p); it = g_patches.end () - 1; }
 
-    if (! poke (p.address, p.last))
+    std::string why;
+    if (! (p.code ? write_code (p.address, p.last, &why) : poke (p.address, p.last)))
     {
       if (ours) g_patches.erase (it);
-      r ["error"] = "Could not write; earlier writes of this call stand";
+      r ["error"] = "Could not write" + (why.empty () ? std::string () : " (" + why + ")") + "; earlier writes of this call stand";
       out.push_back (r);
       break;
     }
 
     it->last = p.last;
+    it->code |= p.code;
 
     std::vector <BYTE> after (p.last.size ());
     if (peek (p.address, after)) r ["after"] = hex (after);
@@ -939,7 +953,8 @@ static json op_hello (const json&)
            { "exe",    utf8 (module_path (nullptr)) }, { "sk_dll", utf8 (module_path (g_sk)) },
            { "config", utf8 (g_dir) },                 { "sk_role", role ? role () : 0 },
            { "hwnd",   hwnd ? (unsigned long long)(uintptr_t)hwnd () : 0 },
-           { "changes", describe_changes () }, { "memory_changes", describe_patches () } };
+           { "changes", describe_changes () }, { "memory_changes", describe_patches () },
+           { "features", { "breakpoint", "stub", "code_write" } } };
 }
 
 static json op_restore (const json& q)
@@ -967,6 +982,8 @@ static json op_keep (const json&)
 #include "code.inl"
 #include "guard.inl"
 #include "io.inl"
+#include "patch.inl"
+#include "breakpoint.inl"
 
 static json execute (const json& q)
 {
@@ -987,6 +1004,8 @@ static json execute (const json& q)
   if (op == "code")     return op_code     (q);
   if (op == "guard")    return op_guard    (q);
   if (op == "files")    return op_files    (q);
+  if (op == "stub")     return op_stub     (q);
+  if (op == "breakpoint") return op_breakpoint (q);
 
   throw Error { "Unknown operation " + op };
 }
@@ -1024,6 +1043,7 @@ static void undo_on_disconnect (void)
   if (! g_trace_slots.empty ()) audit ("trace undone on disconnect: " + dump (trace_unpatch ()));
 
   if (g_io.hooked) { io_unhook (); audit ("file trace undone on disconnect"); }
+  if (bp_active ()) audit ("breakpoint removed on disconnect: " + dump (bp_end ()));
   record_end ();
 }
 
@@ -1069,6 +1089,7 @@ static void serve (void)
     // Reads that are repeated often (a watch's, a stack walk's) are only logged when they fail. Never anything that changes something
     const bool quiet = (request.find ("\"op\":\"get\"")    != std::string::npos || request.find ("\"op\":\"code\"") != std::string::npos ||
                         request.find ("\"op\":\"guard\"") != std::string::npos ||
+                        (request.find ("\"op\":\"breakpoint\"") != std::string::npos && request.find ("\"action\":\"read\"") != std::string::npos) ||
                         request.find ("\"op\":\"frames\"") != std::string::npos) &&
                        request.find ("\"quiet\":true") != std::string::npos &&
                        reply.find   ("\"ok\":true")  != std::string::npos;
@@ -1081,6 +1102,7 @@ static void serve (void)
 
 static DWORD WINAPI worker (void*)
 {
+  g_worker_tid = GetCurrentThreadId ();
   while (! g_stop)
   {
     if (ConnectNamedPipe (g_pipe, nullptr) || GetLastError () == ERROR_PIPE_CONNECTED)
