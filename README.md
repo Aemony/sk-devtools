@@ -17,9 +17,19 @@ Tools, reference docs and assistant skills for troubleshooting and developing
 Reference: [docs/console.md](docs/console.md) describes Special K's command console, with every known
 command and variable.
 
+## Download
+
+The [latest release](https://github.com/Aemony/sk-devtools/releases/latest) has two files:
+
+- [`sk-live.exe`](https://github.com/Aemony/sk-devtools/releases/latest/download/sk-live.exe), for live patching only. It needs nothing else from here.
+- [`sk-devtools.zip`](https://github.com/Aemony/sk-devtools/releases/latest/download/sk-devtools.zip), this repository with all tools in `bin`.
+
+The programs are not signed, so Windows can warn about them. Antivirus software can object to `sk-attach` and `sk-bridge`, which load a DLL into a
+running game.
+
 ## Build
 
-Needs Visual Studio with the C++ tools. Everything goes into `bin`:
+To make them yourself. Needs Visual Studio with the C++ tools. Everything goes into `bin`:
 
 ```powershell
 .\build.cmd
@@ -39,7 +49,7 @@ Needs Visual Studio with the C++ tools. Everything goes into `bin`:
 `skills` has one folder per skill, and the repository doubles as a Claude Code plugin and marketplace. The plugin
 also starts sk-mcp.
 
-Install it once, in a terminal, from a clone of this repository:
+Install it once, in a terminal, from the unpacked `sk-devtools.zip` or a clone of this repository:
 
 ```powershell
 claude plugin marketplace add C:\path\to\sk-devtools
@@ -50,8 +60,8 @@ claude plugin install sk-devtools@sk-devtools
 ```
 
 With the GitHub repository, use `<owner>/sk-devtools` in place of the path in the first command. New sessions then have the
-skills and the server. A plugin installed from a clone runs from that clone: keep it there, and build it. An installed
-copy from GitHub has no `bin`: run `build.cmd` in it, or build a clone and use that. The server cannot start without.
+skills and the server. A plugin installed from a folder runs from that folder: keep it there. A clone has no `bin` until you
+build it, nor has an installed copy from GitHub: run `build.cmd` in it, or use the zip. The server cannot start without.
 
 To try it for one session without installing, run this from your project's folder:
 

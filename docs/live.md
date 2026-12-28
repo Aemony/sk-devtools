@@ -3,8 +3,11 @@
 Replaces functions of Special K (SK) in a running game with edited ones, a second or two after saving the source, without
 restarting the game. SK keeps its state. For 64-bit and 32-bit games, and for SK's development only.
 
-It needs an SK checkout with `tools\livepatch.bat`, whose development build includes the other half of this. SK's
+It needs an SK checkout with `tools\livepatch.bat`, whose development build includes the other half of this, and Visual Studio to build that. SK's
 `docs\live-patching.md` explains the design.
+
+`sk-live.exe` is one file that needs nothing else from here: [download it](https://github.com/Aemony/sk-devtools/releases/latest/download/sk-live.exe), or build it with
+`build.cmd`. A DLL that was built on another PC, or in another folder, can't be patched: `sk-live` uses what that build left behind.
 
 ## Use
 
@@ -19,7 +22,7 @@ For 32-bit games, build with `.\tools\livepatch.bat 32`. With both built, the ga
 Then let it patch on every save. Run this in the checkout, or give it the folder, and leave it running:
 
 ```powershell
-C:\path\to\sk-devtools\bin\sk-live.exe watch
+C:\path\to\sk-live.exe watch
 ```
 
 | Command | Does |

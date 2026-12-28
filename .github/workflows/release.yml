@@ -1,0 +1,105 @@
+# Builds the tools on every change. If the version in .claude-plugin/plugin.json has no release yet, a push to main publishes one.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-2022
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the version
+        id: version
+        shell: pwsh
+        run: |
+          $Version = (Get-Content .claude-plugin\plugin.json -Raw | ConvertFrom-Json).version
+          $Server  = [regex]::Match((Get-Content mcp\server.cpp -Raw), 'VERSION\s*=\s*"([^"]+)"').Groups[1].Value
+          if (-not $Version -or $Version -ne $Server) { throw "plugin.json says '$Version' and mcp\server.cpp says '$Server': raise both" }
+          "version=$Version" >> $env:GITHUB_OUTPUT
+
+      - name: Build
+        shell: cmd
+        run: build.cmd
+
+      # The rest needs a game, see mcp\test
+      - name: Check that they start
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $Reply = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .\bin\sk-mcp.exe | ConvertFrom-Json
+          if ($Reply.result.serverInfo.version -ne $env:VERSION) { throw "sk-mcp does not answer with version $env:VERSION" }
+          $Status = .\bin\sk-live.exe status
+          if ($LASTEXITCODE -or $Status -notlike '*No game is running*') { throw "sk-live status: $Status" }
+
+      # The repository with bin, so that it also works as a plugin. The names have no version: links to the latest release stay the same.
+      - name: Package
+        shell: pwsh
+        run: |
+          mkdir out | Out-Null
+          $Files = Get-ChildItem bin -File | ForEach-Object { "--add-file=bin/$($_.Name)" }
+          git archive --format=zip -9 -o out/sk-devtools.zip --prefix=sk-devtools/bin/ $Files --prefix=sk-devtools/ HEAD
+          if ($LASTEXITCODE) { throw 'git archive failed' }
+          Copy-Item bin\sk-live.exe out
+          Get-FileHash out\* | Format-List Hash, Path
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: out
+
+      - name: Publish, unless this version was published already
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "::notice::$VERSION is already published. Raise the version in .claude-plugin/plugin.json and mcp/server.cpp for a new release."
+            exit 0
+          fi
+
+          # What the commit that raised the version says, without its line breaks
+          commit=$(git log -1 --format=%H -G'"version"' -- .claude-plugin/plugin.json)
+          {
+            git log -1 --format=%b "$commit" | grep -vi '^co-authored-by:' | perl -0pe 's/(?<!\n)\n[ ]*(?=[^\s-])/ /g'
+            echo
+            echo "| Download | For |"
+            echo "|---|---|"
+            echo "| \`sk-live.exe\` | Live patching only. It needs nothing else from here, see [docs/live.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/v$VERSION/docs/live.md) |"
+            echo "| \`sk-devtools.zip\` | All tools with their documentation, also usable as a Claude Code plugin |"
+            echo
+            echo "The programs are not signed, so Windows can warn about them."
+          } | tee "$RUNNER_TEMP/notes.md"
+
+          gh release create "v$VERSION" out/sk-live.exe out/sk-devtools.zip --target "$GITHUB_SHA" --title "sk-devtools $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

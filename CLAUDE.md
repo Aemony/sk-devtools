@@ -25,7 +25,8 @@
 - After changing `bridge`, `mcp` or `attach`, run `mcp\test\test.py` and `mcp\test\memory.ps1` with both architectures. Back SK's global `osd.ini` up
   first and put it back after: SK saves its widget layout there, to fit the test window.
 - Keep `PROTOCOL` in `bridge/bridge.cpp` and `mcp/server.cpp` in step, and the versions in `mcp/server.cpp` and `plugin.json`.
-  Raise the version with every release, for copies installed from GitHub.
+  Raise the version with every release, for copies installed from GitHub. A push to `main` with a version that has no release yet publishes one
+  (`.github/workflows/release.yml`), with the message of the commit that raised it as its notes.
 - Keep the structs in `bridge/bridge.cpp` in step with SK's `include/SpecialK/command.h`, and test both architectures.
 - Keep `live/patch.h` in step with `src/diagnostics/live_patch.cpp` in SK, and raise the version in both when it changes.
 - After changing `live`, run `sk-live check all`, also with `--32`, on unedited SK sources: no function may look changed. `sk_live` of sk-mcp runs `sk-live.exe` and
