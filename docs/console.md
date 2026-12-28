@@ -97,6 +97,9 @@ Double and Byte exist in the enum but cannot be created.
 | `mem` | see below | Reads or writes memory |
 | `GetUpdate` | [product] | Starts an update. See above |
 | `SK::Framerate::ResetLimit` | none | Resets the frame limiter. Reports status 0 |
+| `LivePatch.Status` | none | Lists the functions that [sk-live](live.md) replaced, and the result of the last change. Development builds only, as are the next two |
+| `LivePatch.Undo` | [all \| file] | Takes back the last patch, all, or those of one source file. Returns before it is done: read `LivePatch.Status` after |
+| `LivePatch.Redo` | [file] | Takes back that undo, for all files or one. Returns before it is done |
 | `D3D11.ShaderMods.Load` | [ini] | (Re)loads `d3d11_shaders.ini`, or the named file |
 | `D3D11.ShaderMods.Unload` | ini | Unloads a shader INI |
 | `D3D11.ShaderMods.ToggleConfig` | ini | Loads it, or unloads it if loaded |

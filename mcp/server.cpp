@@ -58,7 +58,7 @@ using json = nlohmann::json;
 using std::string;
 using std::wstring;
 
-static const char* VERSION  = "0.10.0"; // Same as .claude-plugin/plugin.json
+static const char* VERSION  = "0.11.0"; // Same as .claude-plugin/plugin.json
 static const int   PROTOCOL = 2;       // Must match bridge/bridge.cpp
 
 struct Error { string text; };
@@ -557,15 +557,22 @@ static Connect connect (void)
   return CONNECTED;
 }
 
-// Runs sk-attach of the game's architecture and returns its output
-static string run_attach (bool is32, DWORD* code)
+// The attached game. Its tools, and Special K, are then 32-bit too
+static bool is_32bit ()
 {
-  const wstring exe = own_folder () + (is32 ? L"\\sk-attach32.exe" : L"\\sk-attach64.exe");
+  BOOL wow = FALSE;
+  return g_game.process && IsWow64Process (g_game.process, &wow) && wow;
+}
+
+// Runs one of the other tools, which have time limits of their own, and returns its output
+static string run_tool (const wstring& name, const wstring& arguments, DWORD* code)
+{
+  const wstring exe = own_folder () + L"\\" + name;
   if (! exists (exe)) throw Error { utf8 (exe) + " is missing: run build.cmd" };
 
   SECURITY_ATTRIBUTES sa = { sizeof (sa), nullptr, TRUE };
   HANDLE out_r, out_w, nul;
-  if (! CreatePipe (&out_r, &out_w, &sa, 0)) throw Error { "Could not start sk-attach" };
+  if (! CreatePipe (&out_r, &out_w, &sa, 0)) throw Error { "Could not start " + utf8 (name) };
   SetHandleInformation (out_r, HANDLE_FLAG_INHERIT, 0);
   nul = CreateFileW (L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
 
@@ -584,7 +591,7 @@ static string run_attach (bool is32, DWORD* code)
   InitializeProcThreadAttributeList (si.lpAttributeList, 1, 0, &bytes);
   UpdateProcThreadAttribute (si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof (handles), nullptr, nullptr);
 
-  wstring line = L"\"" + exe + L"\" " + std::to_wstring (g_game.pid);
+  wstring line = L"\"" + exe + L"\" " + arguments;
   PROCESS_INFORMATION pi = { };
   const BOOL ok = CreateProcessW (exe.c_str (), line.data (), nullptr, nullptr, TRUE,
                                   CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi);
@@ -598,14 +605,14 @@ static string run_attach (bool is32, DWORD* code)
     char  buf [1024];
     DWORD n;
     while (ReadFile (out_r, buf, sizeof (buf), &n, nullptr) && n) text.append (buf, n);
-    WaitForSingleObject (pi.hProcess, INFINITE); // It has time limits of its own
+    WaitForSingleObject (pi.hProcess, INFINITE);
     GetExitCodeProcess (pi.hProcess, code);
     CloseHandle (pi.hProcess);
     CloseHandle (pi.hThread);
   }
   CloseHandle (out_r);
 
-  if (! ok) throw Error { "Could not start sk-attach" };
+  if (! ok) throw Error { "Could not start " + utf8 (name) };
   while (! text.empty () && strchr ("\r\n", text.back ())) text.pop_back ();
   return text;
 }
@@ -685,9 +692,7 @@ static json tool_attach (const json& a)
 
     if (c == NO_PIPE)
     {
-      BOOL wow = FALSE;
-      IsWow64Process (g_game.process, &wow);
-      text = run_attach (wow, &code);
+      text = run_tool (is_32bit () ? L"sk-attach32.exe" : L"sk-attach64.exe", std::to_wstring (pid), &code);
       for (int i = 0; i < 30 && (c = connect ()) == NO_PIPE && code == 0; ++i) Sleep (100);
     }
 
@@ -1123,6 +1128,8 @@ static void choose_debuggers (void)
 #include "files.inl"
 #include "graphics.inl"
 
+#include "live.inl"
+
 struct Tool
 {
   const char* name;
@@ -1385,7 +1392,19 @@ static const std::vector <Tool>& tools (void)
                            "HDR: how the picture maps light. sdr (default): SDR white is white, brighter is cut off. peak: the brightest is white") },
         { "max_width",  d (I, "Of the picture, default 1280") },
         { "save",       d (B, "Also write it at full size to the temporary folder: PNG, and in HDR a JPEG XR with the scRGB values") } },
-      { }, true, tool_screenshot } };
+      { }, true, tool_screenshot },
+
+    { "sk_live", "Replaces functions of Special K itself with edited ones in the running game, without a restart: edit a .cpp file or header of a "
+                 "Special K checkout that was built with its tools\\livepatch.bat, then patch. Needs that build in the game. check: what would "
+                 "change, or why it can't be done; needs no game. patch: compiles the file and applies it, which takes seconds. "
+                 "For a header, that is every file that the change can reach, which can take a minute. A file without edits "
+                 "goes back to the original code. undo: the last patch, or with file or all more. redo: what was undone. status: games that can be patched, and their patches. "
+                 "patch, undo and redo need level full. Patches stay after sk_detach, until undone or the game closes. Read docs/live.md first.",
+      { { "action",    d ({ { "type", "string" }, { "enum", { "check", "patch", "undo", "redo", "status" } } }, "What to do") },
+        { "file",      d (S, "check and patch: full path of the .cpp file or header. undo and redo: only its patches; a file name will do") },
+        { "all",       d (B, "undo: all patches") },
+        { "new_state", d (B, "check and patch: go ahead when it can't tell which static variables existed before. Those start over") } },
+      { "action" }, false, tool_live } };
 
   return list;
 }

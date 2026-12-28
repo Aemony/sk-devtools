@@ -29,6 +29,7 @@ user's desktop.
 | `sk_trace` | Records the game's calls to its DXGI swap chain and factory; see [diagnose.md](diagnose.md) | full (to start) |
 | `sk_files` | Records which files the game opens and reads, and in which frames; see [diagnose.md](diagnose.md#files) | full (to start) |
 | `sk_write` | Writes to the game's memory or code | full |
+| `sk_live` | Replaces functions of a development build of SK with edited ones, or takes that back; see [live.md](live.md) | full (to change) |
 | `sk_notify` | Shows the player a notification in the game; see [Notifications](#notifications) | observe |
 | `sk_detach` | Disconnects, and puts changed settings and memory back unless told to keep them | none |
 
@@ -77,6 +78,7 @@ breakpoint is taken out. Exceptions:
   folder, the next `sk_attach` reports it, and `sk_restore` puts it back.
 - Memory changes end with the game, and are not saved.
 - Console commands (`sk_run`), and text that was empty before, cannot be undone.
+- Live patches (`sk_live`) stay until its `undo`, or until the game closes.
 
 ## By hand
 
@@ -97,6 +99,8 @@ process name and by file (with stand-ins).
 
 In use with one real game (NieR: Automata, 64-bit, global injection, in Claude Code): attaching, snapshots, logs, all memory tools,
 notifications, and undoing writes.
+
+`sk_live`: all of its actions, by hand, in the small app only.
 
 Not tested: other real games, other render APIs, games running as administrator, and real anti-cheat.
 

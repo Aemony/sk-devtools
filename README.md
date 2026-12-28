@@ -11,6 +11,7 @@ Tools, reference docs and assistant skills for troubleshooting and developing
 | `sk-bridge` | The DLL in the game that sk-mcp talks to | [docs/bridge.md](docs/bridge.md) |
 | `sk-attach` | Loads the bridge or a probe into a game that is already running | [docs/attach.md](docs/attach.md) |
 | `sk-sym` | Looks up functions and globals in Special K's PDB | [docs/probes.md](docs/probes.md) |
+| `sk-live` | Replaces functions of a running Special K with edited ones, without restarting the game | [docs/live.md](docs/live.md) |
 | Probes | Hook one of Special K's own functions in a running game, to log or change it | [docs/probes.md](docs/probes.md) |
 
 Reference: [docs/console.md](docs/console.md) describes Special K's command console, with every known
@@ -71,7 +72,7 @@ claude --plugin-dir C:\path\to\sk-devtools
 
 | Folder | Content |
 |---|---|
-| `mcp`, `bridge`, `attach`, `symbols`, `probe` | Source and scripts per tool |
+| `mcp`, `bridge`, `attach`, `symbols`, `live`, `probe` | Source and scripts per tool |
 | `console` | The known console names |
 | `common` | Code they share |
 | `docs`, `skills` | Documentation and skills |

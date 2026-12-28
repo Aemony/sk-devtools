@@ -4,7 +4,7 @@
 
 ## Rules
 
-1. **Ask the user before** attaching to a game (`sk_attach` asks by itself; never add `--allow` unless the user says so), loading a probe, writing memory (`sk_write`, `sk_patch`, or `mem` with a value), setting a breakpoint (`sk_breakpoint`), or using
+1. **Ask the user before** attaching to a game (`sk_attach` asks by itself; never add `--allow` unless the user says so), loading a probe, patching with `sk-live` or `sk_live`, writing memory (`sk_write`, `sk_patch`, or `mem` with a value), setting a breakpoint (`sk_breakpoint`), or using
    anything in "Avoid unless you mean it" in [docs/console.md](docs/console.md).
 2. **Never** attach to online games or games with anti-cheat.
 3. **Look before you change.** `sk_get` never executes anything; `sk_run` does.
@@ -27,6 +27,9 @@
 - Keep `PROTOCOL` in `bridge/bridge.cpp` and `mcp/server.cpp` in step, and the versions in `mcp/server.cpp` and `plugin.json`.
   Raise the version with every release, for copies installed from GitHub.
 - Keep the structs in `bridge/bridge.cpp` in step with SK's `include/SpecialK/command.h`, and test both architectures.
+- Keep `live/patch.h` in step with `src/diagnostics/live_patch.cpp` in SK, and raise the version in both when it changes.
+- After changing `live`, run `sk-live check all`, also with `--32`, on unedited SK sources: no function may look changed. `sk_live` of sk-mcp runs `sk-live.exe` and
+  passes its output on.
 - Keep the results in `common/common.h` and the messages in `attach/attach.cpp` in step.
 - If a documented console name is gone, check SK's `AddVariable`/`AddCommand` calls, and update
   `console/names.txt` and `docs/console.md`.

@@ -2,6 +2,9 @@ source
 mem
 GetUpdate
 SK::Framerate::ResetLimit
+LivePatch.Status
+LivePatch.Undo
+LivePatch.Redo
 D3D11.ShaderMods.Load
 D3D11.ShaderMods.Unload
 D3D11.ShaderMods.ToggleConfig

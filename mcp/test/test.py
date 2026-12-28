@@ -115,7 +115,7 @@ check('unknown version gets a known one', s.ask('initialize', protocolVersion='1
 s.raw('{"jsonrpc":"2.0","method":"notifications/initialized"}')
 check('ping, and no reply to the notification', s.ask('ping')['result'] == {})
 tools = s.ask('tools/list')['result']['tools']
-check('tools have object schemas', len(tools) == 30 and all(t['inputSchema']['type'] == 'object' for t in tools), tools)
+check('tools have object schemas', len(tools) == 31 and all(t['inputSchema']['type'] == 'object' for t in tools), tools)
 s.raw('nonsense')
 check('bad JSON', json.loads(s.q.get(timeout=5))['error']['code'] == -32700)
 s.raw('[1]')
@@ -123,12 +123,14 @@ check('bad request', json.loads(s.q.get(timeout=5))['error']['code'] == -32600)
 check('unknown method', s.ask('nope')['error']['code'] == -32601)
 
 # Without a game
-for t, a in [('sk_snapshot', {}), ('sk_set', dict(name='TargetFPS', value='1')), ('sk_log', {}), ('sk_run', dict(command='x'))]:
+for t, a in [('sk_snapshot', {}), ('sk_set', dict(name='TargetFPS', value='1')), ('sk_log', {}), ('sk_run', dict(command='x')), ('sk_live', dict(action='undo'))]:
     ok, r = s.tool(t, **a)
     check(f'{t} refuses before attaching', not ok and 'sk_attach' in r['error'], r)
 ok, r = s.tool('sk_attach', game='nonexistent.exe'); check('no such game', not ok, r)
 ok, r = s.tool('sk_attach', game=EXE, levle='full'); check('misspelt argument refused', not ok and 'levle' in r['error'], r)
 ok, r = s.tool('sk_attach', game=EXE, level='god'); check('bad level refused', not ok, r)
+for bad in ['framerate.cpp', 'C:\\x.txt', 'C:\\x" --pid 1 "y.cpp']:
+    ok, r = s.tool('sk_live', action='check', file=bad); check(f'sk_live refuses {bad}', not ok and r['error'].startswith('file must'), r)
 ok, r = s.tool('sk_games'); check('sk_games finds it', ok and any(g['pid'] == game.pid for g in r['processes']), r)
 check('window title is UTF-8', any('\u00e9' in (g['window'] or '') for g in r['processes']), r)
 
@@ -152,6 +154,7 @@ for bad in ['..\\dxgi.ini', 'dxgi.ini', 'C:\\x.log', 'a.log:b.log']:
 ok, r = s.tool('sk_set', name='TargetFPS', value='30'); check('set refused at observe', not ok and 'settings' in r['error'], r)
 ok, r = s.tool('sk_run', command='mem i 0'); check('run refused at observe', not ok, r)
 ok, r = s.tool('sk_restore'); check('restore refused at observe', not ok, r)
+ok, r = s.tool('sk_live', action='undo', all=True); check('live patches refused at observe', not ok and 'full' in r['error'], r)
 
 # Another client
 s2 = Server('--allow', f'full:{EXE}')
@@ -194,6 +197,17 @@ ok, r = s.tool('sk_run', command='mem s 0'); check('run', ok and '23117' in r['r
 ok, r = s.tool('sk_run', command='mem i ffffffff00000000' if x64 else 'mem i 80000000'); print('      fault:', r)
 ok, r = s.tool('sk_run', command='TargetFPS 20'); check('run refuses a variable', not ok and 'use set' in r['error'], r)
 ok, r = s.tool('sk_get', names=['TargetFPS']); check('still alive', ok, r)
+
+# Live patches need a build of Special K's tools\\livepatch.bat
+ok, r = s.tool('sk_live', action='undo')
+if dll.parent.parent.name == 'LivePatch':
+    check('nothing to undo yet', not ok and 'nothing to undo' in r['error'], r)
+    ok, r = s.tool('sk_live', action='status'); check('live patch status', ok and EXE in r['output'], r)
+    ok, r = s.tool('sk_live', action='check', file=str(dll.parents[3] / 'src' / 'crc32.cpp'))
+    check('live patch check', ok and 'No function changed' in r['output'], r)
+    ok, r = s.tool('sk_live', action='check', file=str(dll.parents[3] / 'include' / 'SpecialK' / 'diagnostics' / 'live_patch.h'))
+    check('live patch check of a header', ok and 'No function changed' in r['output'], r)
+else: check('no live patches with this build', not ok, r)
 
 # Keep, then changed by something else
 s.tool('sk_set', name='TargetFPS', value='55')

@@ -7,7 +7,8 @@ description: Hook one of Special K's own internal functions in a running game to
 
 Paths are relative to the repository root, two folders above this file. Read `CLAUDE.md` there for the shared rules.
 
-1. Consider a log line in Special K's source first: simpler and safer when a rebuild and restart are possible.
+1. Consider a log line in Special K's source first: simpler and safer when a rebuild and restart are possible. If the game runs
+   a live patch build of Special K, `sk_live` adds it without either; see `docs/live.md`.
    Consider the console (sk-console skill) for settings.
 2. Read `docs/probes.md` in full.
 3. Get the exact DLL the game loads, with its PDB. Find the function in the source, then in the PDB:
